@@ -23,7 +23,7 @@ There is no intermediate coding agent or second model. ChatGPT calls the MCP too
 - Bounded tool output with spill files for large command output
 - Image reads for JPG, PNG, GIF, WebP, and BMP
 - Append-only audit metadata without copying source code or command payloads
-- No synchronous filesystem or subprocess APIs in `src/` or `tests/`
+- Filesystem and subprocess operations are asynchronous, except for the small lifecycle logger, which uses a synchronous stderr write so exit diagnostics are not left in an asynchronous buffer.
 
 ## Requirements
 
@@ -169,6 +169,31 @@ Additional hard-coded safety-of-operation limits:
 
 ## Runtime files
 
+### Lifecycle diagnostics (stderr)
+
+Startup, shutdown, and unexpected failures produce single-line JSON records prefixed with `[code-mcp]`. Each record includes a UTC timestamp (`ts`), process ID (`pid`), and `event`. There is no logging dependency, separate log file, or periodic heartbeat.
+
+The main events are:
+
+- `starting` / `ready`: version, Bun version and parent PID at startup, then the active working directory and audit path.
+- `signal` / `shutdown`: SIGHUP reloads or termination reasons such as SIGTERM and SIGINT.
+- `stdin_end` / `stdin_close` / `transport_closed`: distinguish input EOF from an MCP transport closing.
+- `mcp_error` / `stdio_error` / `tool_error` / `fatal`: error messages and stacks for protocol, pipe, internal tool, and unhandled failures.
+- `exit`: final exit code, reason, and uptime in milliseconds.
+
+For example, a SIGTERM shutdown ends with records like these:
+
+```text
+[code-mcp] {"ts":"2026-09-19T00:00:00.000Z","pid":1234,"event":"shutdown","reason":"SIGTERM","code":0}
+[code-mcp] {"ts":"2026-09-19T00:00:00.001Z","pid":1234,"event":"exit","code":0,"reason":"SIGTERM","uptimeMs":120000}
+```
+
+SIGINT/SIGTERM retain their normal exit code of `0`. Uncaught exceptions, unhandled promise rejections, and stdout pipe errors are logged and terminate with code `1`; the server does not continue after these failures. Recoverable protocol errors are logged without forcing a restart.
+
+Diagnostics do not deliberately duplicate tool arguments or results. Error messages/stacks can still contain paths or upstream details, so keep stderr logs private. Logging is best-effort: SIGKILL, power loss, and native runtime crashes may leave no final record; check supervisor/kernel logs in those cases.
+
+Your launcher or service manager captures stderr. After changing source files, restart that service to load the new code; configuration hot reload does not reload TypeScript modules.
+
 ### Audit log
 
 Default location:
@@ -179,7 +204,7 @@ Default location:
 
 Each tool call appends one NDJSON record containing metadata such as:
 
-- tool name
+- tool name and server PID (for correlation with lifecycle diagnostics)
 - path/cwd metadata
 - byte counts
 - short SHA-256 content/command hashes
@@ -256,10 +281,11 @@ bun run typecheck
 bun run test
 ```
 
-Or run the test file directly:
+Or run the suites separately:
 
 ```bash
 bun run tests/mcp-e2e-test.ts
+bun run tests/lifecycle-test.ts
 ```
 
 The suite covers:
@@ -279,12 +305,13 @@ The suite covers:
 - SIGHUP reload
 - path expansion
 - audit metadata and permissions
+- lifecycle diagnostics in isolated child processes: SIGINT/SIGTERM, stdin EOF, SIGHUP, protocol errors, stdout EPIPE, uncaught exceptions, and unhandled rejections
 
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/index.ts` | MCP server, tool registration, instructions, config hot reload, audit wrapper |
+| `src/index.ts` | MCP server, tool registration, config hot reload, audit wrapper, lifecycle diagnostics |
 | `src/tools.ts` | `read`, `write`, `edit`, and `bash` |
 | `src/jobs.ts` | Background job lifecycle and I/O |
 | `src/edit-diff.ts` | Exact/fuzzy edit semantics |
@@ -293,10 +320,11 @@ The suite covers:
 | `src/config.ts` | Config loading, clamping, path expansion, hot reload |
 | `src/audit.ts` | Append-only redacted audit metadata |
 | `tests/mcp-e2e-test.ts` | Real-protocol E2E and regression suite |
+| `tests/lifecycle-test.ts` | Isolated process/stdio failure diagnostics regression suite |
 
 ## Design notes
 
-- No synchronous APIs are used in `src/` or `tests/`.
+- File and subprocess operations are asynchronous, except for the small lifecycle logger: it writes synchronously to stderr so exit diagnostics are not left in an asynchronous buffer.
 - Config reloads are deduplicated when multiple calls arrive concurrently.
 - Bash output byte counts are accumulated per chunk rather than repeatedly recalculating an ever-growing string.
 - Bash timeout terminates the whole POSIX process group: `SIGTERM` first, then `SIGKILL` after 3 seconds if required.

@@ -490,6 +490,8 @@ const auditPath = `${SCRATCH}/audit.ndjson`;
 const auditText = await readFile(auditPath, "utf8");
 check("audit does not contain sensitive write/bash payloads", !auditText.includes(auditSecret));
 check("audit still records content-hash metadata", auditText.includes("contentHash") && auditText.includes("commandHash"));
+const auditCalls = auditText.trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.event === "tool_call");
+check("audit PID matches the server process", auditCalls.length > 0 && auditCalls.every((entry) => entry.pid === pid));
 check("audit file permissions are 0600", ((await stat(auditPath)).mode & 0o777) === 0o600);
 
 await client.close();

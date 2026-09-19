@@ -16,6 +16,7 @@
  * stdout is reserved for MCP protocol traffic; logs always go to stderr.
  */
 import { createHash } from "node:crypto";
+import { writeSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -25,6 +26,66 @@ import { createAuditor } from "./audit.ts";
 import * as T from "./tools.ts";
 import * as J from "./jobs.ts";
 import { formatSize } from "./truncate.ts";
+
+const VERSION = "0.1.0";
+const startedAt = Date.now();
+let exitReason = "unknown";
+
+// Low-volume diagnostics only. Synchronous stderr writes also work during process exit.
+function logEvent(event: string, fields: Record<string, unknown> = {}): void {
+  try {
+    writeSync(2, `[code-mcp] ${JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, event, ...fields })}\n`);
+  } catch {
+    // A closed log pipe must not cause another exception during shutdown.
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.stack ?? error.message : String(error);
+}
+
+function shutdown(reason: string, code: number): never {
+  exitReason = reason;
+  logEvent("shutdown", { reason, code });
+  try {
+    J.shutdownJobs();
+  } catch (error) {
+    logEvent("shutdown_error", { error: errorText(error) });
+    code = 1;
+  }
+  process.exit(code);
+}
+
+// Install these before configuration loading so startup failures are also recorded.
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => shutdown(signal, 0));
+}
+for (const event of ["uncaughtException", "unhandledRejection"] as const) {
+  process.on(event, (error) => {
+    logEvent("fatal", { reason: event, error: errorText(error) });
+    shutdown(event, 1); // Never continue serving after an unhandled failure.
+  });
+}
+process.once("beforeExit", () => {
+  if (exitReason === "unknown") exitReason = "event_loop_empty";
+});
+process.on("exit", (code) => {
+  logEvent("exit", { code, reason: exitReason, uptimeMs: Date.now() - startedAt });
+});
+// The stdio SDK does not report stdin EOF through its onclose callback.
+process.stdin.once("end", () => {
+  if (exitReason === "unknown") exitReason = "stdin_end";
+  logEvent("stdin_end");
+});
+process.stdin.once("close", () => {
+  if (exitReason === "unknown") exitReason = "stdin_close";
+  logEvent("stdin_close");
+});
+process.stdout.on("error", (error) => {
+  logEvent("stdio_error", { stream: "stdout", error: errorText(error) });
+  shutdown("stdout_error", 1);
+});
+logEvent("starting", { version: VERSION, ppid: process.ppid, bun: process.versions.bun, entry: import.meta.url });
 
 const cfgStore = createConfigStore();
 const cfg0 = await cfgStore.get();
@@ -101,9 +162,14 @@ const INSTRUCTIONS = [
 // Registration
 // ---------------------------------------------------------------------------
 const server = new McpServer(
-  { name: "code-mcp", version: "0.1.0" },
+  { name: "code-mcp", version: VERSION },
   { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS },
 );
+server.server.onerror = (error) => logEvent("mcp_error", { error: errorText(error) });
+server.server.onclose = () => {
+  if (exitReason === "unknown") exitReason = "transport_closed";
+  logEvent("transport_closed");
+};
 
 const registered: Record<string, RegisteredTool> = {};
 
@@ -163,11 +229,13 @@ function register(
     try {
       result = await run(ctx, args);
     } catch (e) {
+      logEvent("tool_error", { tool: name, error: errorText(e) });
       result = { content: [{ type: "text", text: `Internal error (${name}): ${(e as Error).message}` }], isError: true };
     }
 
     await auditorFor(cfg.auditFile)({
       event: "tool_call",
+      pid: process.pid,
       tool: name,
       defaultCwd: cfg.defaultCwd,
       cwd: ctx.cwd,
@@ -290,18 +358,15 @@ cfgStore.onChange(async (next, prev) => {
 
 // Force a reload as a fallback beyond mtime/size detection.
 process.on("SIGHUP", () => {
-  console.error("[code-mcp] received SIGHUP; forcing config reload");
-  cfgStore.reload();
+  logEvent("signal", { signal: "SIGHUP", action: "config_reload" });
+  void cfgStore.reload().catch((error) => logEvent("config_reload_error", { error: errorText(error) }));
 });
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    J.shutdownJobs();
-    process.exit(0);
-  });
-}
 
 await server.connect(new StdioServerTransport());
-console.error(
-  `[code-mcp] ready | defaultCwd=${cfg0.defaultCwd} | tools=read,write,edit,bash,job_start,job_status,job_send | no-sandbox | ` +
-    `truncate=${cfg0.limits.maxLines} lines/${formatSize(cfg0.limits.maxBytes)} | config-hot-reload=on | audit=${cfg0.auditFile}`,
-);
+logEvent("ready", {
+  version: VERSION,
+  defaultCwd: cfg0.defaultCwd,
+  tools: Object.keys(registered),
+  truncate: `${cfg0.limits.maxLines} lines/${formatSize(cfg0.limits.maxBytes)}`,
+  audit: cfg0.auditFile,
+});
