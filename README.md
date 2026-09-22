@@ -1,11 +1,13 @@
 # code-mcp
 
-A small stdio MCP server that exposes local coding operations directly to a remote ChatGPT connection.
+A small stdio MCP server that exposes local and SSH-targeted coding operations directly to a remote ChatGPT connection.
 
 ```text
 ChatGPT -> Secure MCP Tunnel -> tunnel-client -> stdio -> code-mcp
                                                    |
                                                    +-> read / write / edit / bash / jobs
+                                                        |
+                                                        +-> optional SSH target
 ```
 
 There is no intermediate coding agent or second model. ChatGPT calls the MCP tools directly.
@@ -16,7 +18,11 @@ There is no intermediate coding agent or second model. ChatGPT calls the MCP too
 ## Features
 
 - Pi-style `read`, `write`, `edit`, and `bash` tools
-- Three minimal background-job tools for long-running commands
+- Optional `target` on all four coding tools for Unix or Windows hosts over SSH
+- Reuses normal OpenSSH aliases/configuration and keeps authenticated ControlMaster sessions warm between calls
+- Windows remote commands use encoded PowerShell; file payloads travel through SSH stdin/stdout instead of shell strings
+- Unified `bash` foreground/background execution plus two job-control tools
+- Every tool declares an MCP `outputSchema` and returns validated `structuredContent` on success
 - Stateless working-directory behavior
 - Config hot reload without restarting the MCP process
 - Pi-compatible edit semantics, including fuzzy matching
@@ -30,6 +36,7 @@ There is no intermediate coding agent or second model. ChatGPT calls the MCP too
 - Linux or another POSIX-like environment is recommended
 - [Bun](https://bun.sh/)
 - Git, for the E2E test suite
+- System OpenSSH client (`ssh`) when using remote targets; normal `~/.ssh/config`, agent, keys, ProxyJump, and host-key settings are reused
 - Optional: OpenAI `tunnel-client` when connecting a local server through Secure MCP Tunnel
 
 ## Install
@@ -57,6 +64,14 @@ Create `~/.config/code-mcp/config.json`:
     "maxImageBytes": 5242880,
     "defaultBashTimeoutSeconds": 100,
     "maxBashTimeoutSeconds": 110
+  },
+
+  // Optional. These are already the defaults.
+  // Leave configFile unset to use normal ~/.ssh/config and system OpenSSH defaults.
+  "ssh": {
+    "idleTimeoutSeconds": 600,
+    "connectTimeoutSeconds": 10,
+    "maxSessions": 8
   }
 }
 ```
@@ -73,28 +88,50 @@ The server writes MCP protocol traffic to stdout and operational logs to stderr.
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `read` | `path`, `offset`, `limit` | Read text with bounded output; supported images are returned as attachments |
-| `write` | `path`, `content` | Create or fully overwrite a file and create parent directories |
-| `edit` | `path`, `edits[]` | Apply exact text replacements against the original file |
-| `bash` | `command`, `timeout` | Run a command in `defaultCwd` and merge stdout/stderr |
-| `job_start` | `command`, `cwd` | Start a long-running command and return immediately |
-| `job_status` | `jobId` (optional) | Inspect one job or list all jobs |
-| `job_send` | `jobId`, `data` or `signal` | Write to stdin or send one Unix signal |
+| `read` | `path`, `offset`, `limit`, `target?` | Read local or SSH-targeted text/images with bounded output |
+| `write` | `path`, `content`, `target?` | Create or fully overwrite a local/remote file and create parent directories |
+| `edit` | `path`, `edits[]`, `target?` | Apply exact text replacements against the original local/remote file |
+| `bash` | `command`, `mode?`, `timeout?`, `target?`, `cwd?` | Run in foreground (default) or start a background job |
+| `job_status` | `jobId` (optional) | Return structured JSON for one background bash job or the current job list |
+| `job_send` | `jobId`, `data` or `signal` | Write to stdin or send one control signal |
 
 There is intentionally no separate `job_kill` tool. Use `job_send` with a signal such as `SIGINT` or `SIGTERM`.
 
-Job IDs are short 8-character random identifiers. Jobs use ordinary pipes rather than a PTY.
+All six tools declare MCP `outputSchema`. Their result design follows what Pi Coding Agent 0.85.1 actually sends to the model: `read` exposes file text, foreground `bash` exposes command output, and mutating/control tools expose only concise success text. Pi's UI-only `details` (for example edit diffs or truncation metadata) are intentionally not mirrored into MCP structured output. Inputs such as `path`, `target`, `cwd`, `mode`, and `timeout` are not echoed back. Error results remain normal MCP errors and are not required to carry structured output.
+
+Job IDs are short 8-character random identifiers. Jobs use ordinary pipes rather than a PTY. Start them with `bash` using `mode: "background"`. The returned job id remembers whether it is local or remote, so `job_status` and `job_send` use only `jobId`.
+
+## SSH targets
+
+Pass an OpenSSH destination or Host alias as `target`:
+
+```text
+bash  { target: "yzzpc", cwd: "D:\\project", command: "Get-Process kicad" }
+read  { target: "yzzpc", path: "C:\\Users\\zyearz\\project\\main.py" }
+write { target: "devbox", path: "/srv/app/note.txt", content: "hello\n" }
+edit  { target: "devbox", path: "/srv/app/config.ts", edits: [...] }
+bash  { target: "yzzpc", cwd: "D:\\project", command: "npm run dev", mode: "background" }
+```
+
+By default code-mcp does **not** pass `-F`; the system `ssh` client therefore uses its normal configuration, including `~/.ssh/config`. An alternate file may be set with `ssh.configFile`.
+
+Each target gets one managed OpenSSH ControlMaster. Consecutive tool calls open channels over the same authenticated connection. After the final foreground call, the session remains cached for `ssh.idleTimeoutSeconds` (10 minutes by default), then code-mcp closes the master and removes its socket. When `ssh.maxSessions` is reached, the least-recently-used idle target is evicted first.
+
+The first connection probes the remote platform. Unix hosts use Bash when available, otherwise POSIX `sh`. Windows hosts use PowerShell 7 when available, otherwise Windows PowerShell. Windows scripts are passed with `-EncodedCommand`, and remote file bytes are transferred through SSH stdin/stdout.
+
+For foreground remote `bash`, the timeout is enforced on the remote host whenever possible so killing the local SSH channel does not leave work running. Windows runs the user command in a child PowerShell and uses `taskkill /T` on timeout. Unix uses the remote `timeout` utility when available. On Unix hosts without `timeout`, code-mcp falls back to the local SSH-channel timeout for compatibility; in that fallback mode, independently detached remote descendants cannot be guaranteed to stop. Background `bash` jobs default to unlimited runtime; when an explicit `timeout` is supplied, code-mcp sends `SIGTERM` at expiry and escalates to `SIGKILL` after 3 seconds if the job is still running.
 
 ## Working-directory semantics
 
-`defaultCwd` is the only base directory for relative paths:
+`bash` accepts optional `cwd` in both foreground and background modes.
 
-- Every `bash` call starts in the latest configured `defaultCwd`.
-- Relative `read`, `write`, and `edit` paths resolve against `defaultCwd`.
-- A one-off directory change should happen inside the command, for example `cd /path && ...`.
-- Absolute file paths are used as-is.
-- There is no process-level `cd` state shared across calls or conversations.
-- If `defaultCwd` does not exist, `bash` and relative file operations fail clearly, while absolute `read`, `write`, and `edit` paths remain usable.
+Without `target`, `bash.cwd` is local. If omitted it defaults to `defaultCwd`; a relative `cwd` resolves from `defaultCwd`.
+
+With `target`, `bash.cwd` uses the remote platform's native syntax. If omitted it defaults to the SSH login working directory discovered on first connection; a relative remote `cwd` resolves from that directory.
+
+`read`, `write`, and `edit` do not have a `cwd` parameter. Their local relative paths resolve from `defaultCwd`; their remote relative paths resolve from the remote login working directory. Absolute paths are used as-is.
+
+No local or remote `cd` state is retained across calls or conversations.
 
 ## Edit semantics
 
@@ -119,17 +156,26 @@ oldText must not be empty in <path>.
 
 ## Long-running jobs
 
-Use `bash` for normal commands that complete within the configured timeout.
+Use foreground `bash` (the default) for normal commands that should return their output directly. Foreground mode uses `defaultBashTimeoutSeconds` when `timeout` is omitted and clamps explicit timeouts to `maxBashTimeoutSeconds`.
 
-Use `job_start` for long builds, tests, servers, or other commands that should not keep one MCP request open:
+Use `bash` with `mode: "background"` for long builds, tests, servers, or other commands that should return immediately. Background mode has no timeout unless one is explicitly supplied:
 
 ```text
-job_start -> returns job id, pid, cwd, and log path
-job_status -> returns state and the latest output tail
+bash { command: "npm run dev", mode: "background" }
+  -> returns only the generated job id and local log path
+job_status -> returns MCP structuredContent plus equivalent JSON text
 job_send -> writes stdin or sends a signal
 ```
 
-Job state is kept in the current `code-mcp` process. Restarting the process terminates running jobs and clears completed-job state.
+`job_status` uses mutually exclusive optional fields. Listing jobs returns only `jobs`; querying a specific `jobId` returns only `job`, including status, timeout information, exit code/signal, output counters, log path, and tail. Fields that are not applicable are omitted rather than emitted as `null`. Its text content is the same data formatted as JSON for clients that only render text.
+
+Structured results intentionally mirror what Pi actually sends to the model, not Pi's UI-only `details`. Text `read` returns only `text` (including any continuation/truncation notice already appended to that text); image reads return only MIME metadata while preserving the image content block. `write`, `edit`, and `job_send` return only a concise `result` string so ChatGPT still sees the model-facing success message even when the client prioritizes `structuredContent`. Foreground `bash` returns only `output`, with timeout/exit/truncation notices embedded in that output just as the model would see them in Pi. Background `bash` returns only the generated `jobId` and `logPath`. `job_status` keeps state useful for inspection but hides internal process IDs, and a single-job query does not echo its input `jobId`.
+
+An explicit background `timeout` is measured in seconds and is not clamped by the foreground `maxBashTimeoutSeconds` setting.
+
+Remote jobs keep one SSH channel open for stdin/stdout/stderr while using the managed ControlMaster for control operations. On Unix with Bash, code-mcp creates a dedicated remote process group so signals reach the job and its descendants while stdin remains usable. On Windows, the PowerShell job pid is tracked and termination signals are mapped to `taskkill /T /F` for the full process tree. `SIGINT`, `SIGTERM`, and `SIGKILL` are accepted for remote Windows jobs.
+
+Job state is kept in the current `code-mcp` process. Restarting the process terminates running local and remote jobs and clears completed-job state.
 
 ## Configuration hot reload
 
@@ -157,8 +203,11 @@ Default values:
 | `maxBytes` | 51200 | 50KB display limit |
 | `maxWriteBytes` | 1048576 | Maximum write/edit result size |
 | `maxImageBytes` | 5242880 | Maximum image read size |
-| `defaultBashTimeoutSeconds` | 100 | Used when `bash.timeout` is omitted |
-| `maxBashTimeoutSeconds` | 110 | Hard upper bound for `bash` |
+| `defaultBashTimeoutSeconds` | 100 | Used when foreground `bash.timeout` is omitted |
+| `maxBashTimeoutSeconds` | 110 | Hard upper bound for foreground `bash` |
+| `ssh.idleTimeoutSeconds` | 600 | Keep an unused authenticated target cached for 10 minutes |
+| `ssh.connectTimeoutSeconds` | 10 | OpenSSH connection setup timeout |
+| `ssh.maxSessions` | 8 | Maximum cached target sessions |
 
 Additional hard-coded safety-of-operation limits:
 
@@ -228,10 +277,19 @@ $XDG_RUNTIME_DIR/code-mcp/
 
 On many Linux systems, `XDG_RUNTIME_DIR` is backed by tmpfs. If it is unavailable, code-mcp falls back to the OS temporary directory.
 
+SSH ControlMaster sockets are kept under:
+
+```text
+$XDG_RUNTIME_DIR/code-mcp/ssh/
+```
+
+and are removed when their session expires or code-mcp shuts down.
+
 Override locations with:
 
 - `CODE_MCP_OUTPUT_DIR`
 - `CODE_MCP_JOB_DIR`
+- `CODE_MCP_SSH_DIR`
 - `CODE_MCP_AUDIT`
 - `CODE_MCP_CONFIG`
 - `CODE_MCP_DEFAULT_CWD`
@@ -240,13 +298,13 @@ Override locations with:
 
 There is deliberately no filesystem sandbox or command blocklist.
 
-The effective boundary is the local OS user running `code-mcp`.
+The effective boundary is the local OS user running `code-mcp` plus whatever SSH identities/configuration that account can use.
 
 That means:
 
-- `read` can read any file that user can read.
-- `write` and `edit` can modify any file that user can modify.
-- `bash` can execute any command that user can execute.
+- local tools can access anything available to the code-mcp OS user;
+- a `target` can access anything available to the corresponding remote SSH account;
+- `~/.ssh/config`, agent identities, ProxyJump rules, and key files can expand the set of reachable machines.
 - `defaultCwd` is a convenience and path-resolution base, not a security boundary.
 
 Run this server only under an account whose permissions match the trust level you want the MCP client to have.
@@ -318,6 +376,9 @@ The suite covers:
 | `src/truncate.ts` | Head/tail truncation |
 | `src/text.ts` | BOM and line-ending helpers |
 | `src/config.ts` | Config loading, clamping, path expansion, hot reload |
+| `src/ssh/transport.ts` | Managed OpenSSH ControlMaster transport |
+| `src/ssh/session-manager.ts` | Per-target cache, idle timeout, and session eviction |
+| `src/ssh/adapter.ts` | Unix/Windows path, file-transfer, shell, and PowerShell adaptation |
 | `src/audit.ts` | Append-only redacted audit metadata |
 | `tests/mcp-e2e-test.ts` | Real-protocol E2E and regression suite |
 | `tests/lifecycle-test.ts` | Isolated process/stdio failure diagnostics regression suite |
@@ -327,7 +388,8 @@ The suite covers:
 - File and subprocess operations are asynchronous, except for the small lifecycle logger: it writes synchronously to stderr so exit diagnostics are not left in an asynchronous buffer.
 - Config reloads are deduplicated when multiple calls arrive concurrently.
 - Bash output byte counts are accumulated per chunk rather than repeatedly recalculating an ever-growing string.
-- Bash timeout terminates the whole POSIX process group: `SIGTERM` first, then `SIGKILL` after 3 seconds if required.
+- Local Bash timeout terminates the whole POSIX process group: `SIGTERM` first, then `SIGKILL` after 3 seconds if required.
+- SSH commands are launched as direct argv-based `ssh` processes; code-mcp never wraps them inside `bash -c "ssh ..."`.
 - Output truncation is based on the true total byte/line count, not on an already-truncated tail buffer.
 
 ## Known differences from pi
@@ -338,6 +400,8 @@ The suite covers:
 ## Known limitations
 
 - Job state is in-memory and does not survive a server restart.
+- Remote job state is still in-memory; reconnecting to an already-running job after a code-mcp process restart is not supported.
+- Unix remote jobs fall back to signaling only the tracked shell pid when Bash is unavailable; full descendant process-group signaling therefore depends on Bash being available.
 - Running jobs are terminated when `code-mcp` shuts down.
 - Audit logs are not rotated automatically.
 - Bash and job spill data can still consume substantial RAM or temporary storage under heavy concurrent output, despite per-task caps.

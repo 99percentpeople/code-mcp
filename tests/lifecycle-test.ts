@@ -97,7 +97,7 @@ async function verifyProtocol(probe: Probe): Promise<void> {
   await probe.waitFor(() => probe.stdout().includes('"id":2'));
   const messages = probe.stdout().trim().split("\n").map((line) => JSON.parse(line));
   assert.ok(messages.every((message) => message.jsonrpc === "2.0"));
-  assert.equal(messages.find((message) => message.id === 2).result.tools.length, 7);
+  assert.equal(messages.find((message) => message.id === 2).result.tools.length, 6);
   assert.ok(!probe.stdout().includes("[code-mcp]"), "Diagnostics must not contaminate stdout");
 }
 function verifyExit(probe: Probe, reason: string, code: number): void {

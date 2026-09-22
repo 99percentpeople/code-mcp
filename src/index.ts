@@ -5,7 +5,7 @@
  *   ChatGPT ──OpenAI tunnel──> tunnel-client ──stdio──> this process
  *
  * The core tool surface follows pi agent (read / write / edit / bash), with
- * job_start / job_status / job_send for tasks that exceed a single MCP response window.
+ * bash background mode plus job_status / job_send for tasks that exceed a single MCP response window.
  *
  * Configuration supports hot reload. Each tool call checks config.json metadata and reloads
  * changes while keeping the last valid config if parsing fails. SIGHUP forces a reload.
@@ -25,6 +25,7 @@ import { createConfigStore, type Config } from "./config.ts";
 import { createAuditor } from "./audit.ts";
 import * as T from "./tools.ts";
 import * as J from "./jobs.ts";
+import { sshSessions } from "./ssh/session-manager.ts";
 import { formatSize } from "./truncate.ts";
 
 const VERSION = "0.1.0";
@@ -44,11 +45,17 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.stack ?? error.message : String(error);
 }
 
-function shutdown(reason: string, code: number): never {
+let shuttingDown = false;
+async function shutdown(reason: string, code: number): Promise<never> {
+  if (shuttingDown) {
+    await new Promise<never>(() => {});
+  }
+  shuttingDown = true;
   exitReason = reason;
   logEvent("shutdown", { reason, code });
   try {
-    J.shutdownJobs();
+    await J.shutdownJobs();
+    await sshSessions.disposeAll();
   } catch (error) {
     logEvent("shutdown_error", { error: errorText(error) });
     code = 1;
@@ -58,12 +65,12 @@ function shutdown(reason: string, code: number): never {
 
 // Install these before configuration loading so startup failures are also recorded.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => shutdown(signal, 0));
+  process.on(signal, () => void shutdown(signal, 0));
 }
 for (const event of ["uncaughtException", "unhandledRejection"] as const) {
   process.on(event, (error) => {
     logEvent("fatal", { reason: event, error: errorText(error) });
-    shutdown(event, 1); // Never continue serving after an unhandled failure.
+    void shutdown(event, 1); // Never continue serving after an unhandled failure.
   });
 }
 process.once("beforeExit", () => {
@@ -76,14 +83,16 @@ process.on("exit", (code) => {
 process.stdin.once("end", () => {
   if (exitReason === "unknown") exitReason = "stdin_end";
   logEvent("stdin_end");
+  void shutdown("stdin_end", 0);
 });
 process.stdin.once("close", () => {
   if (exitReason === "unknown") exitReason = "stdin_close";
   logEvent("stdin_close");
+  if (!shuttingDown) void shutdown("stdin_close", 0);
 });
 process.stdout.on("error", (error) => {
   logEvent("stdio_error", { stream: "stdout", error: errorText(error) });
-  shutdown("stdout_error", 1);
+  void shutdown("stdout_error", 1);
 });
 logEvent("starting", { version: VERSION, ppid: process.ppid, bun: process.versions.bun, entry: import.meta.url });
 
@@ -113,14 +122,13 @@ function buildDescriptions(cfg: Config) {
   const kb = cfg.limits.maxBytes / 1024;
   const max = cfg.limits.maxLines;
   return {
-    read: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${max} lines or ${kb}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+    read: `Read the contents of a local file or a file on an SSH target. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${max} lines or ${kb}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
     write:
-      "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
-    edit: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
-    bash: `Execute a bash command in the configured working directory. Returns stdout and stderr. Output is truncated to last ${max} lines or ${kb}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
-    job_start: "Start a long-running bash command in the background and return immediately with a job id, pid, and log path.",
-    job_status: `Get one background job's status and latest output tail (up to ${kb}KB), or list jobs when jobId is omitted.`,
-    job_send: "Send text to a running job's stdin or send it one Unix signal such as SIGINT or SIGTERM.",
+      "Write content to a local file or a file on an SSH target. Creates the file if it doesn't exist, overwrites if it does, and automatically creates parent directories.",
+    edit: "Edit a local file or a file on an SSH target using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits.",
+    bash: `Execute a shell command locally with bash or on an SSH target using its detected Unix/Windows shell. Optional cwd selects the working directory. mode=foreground waits for completion and returns stdout/stderr; mode=background returns immediately with a job id for job_status/job_send. Foreground commands use the configured default timeout when timeout is omitted. Background commands have no timeout unless timeout is explicitly provided. Output is truncated to last ${max} lines or ${kb}KB (whichever is hit first); foreground overflow is saved to a temp file.`,
+    job_status: `Get one background bash job's status and latest output tail (up to ${kb}KB), or list jobs when jobId is omitted.`,
+    job_send: "Send text to a running job's stdin or send it one control signal such as SIGINT or SIGTERM. Remote Windows jobs map SIGINT/SIGTERM/SIGKILL to process-tree termination.",
   };
 }
 
@@ -141,17 +149,22 @@ const INSTRUCTIONS = [
   "  · When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls",
   "  · Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.",
   "  · Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.",
-  "- bash — Execute bash commands (ls, grep, find, etc.)",
-  "  · Use bash for normal short commands, searches, git, tests and builds that finish within the tool timeout.",
-  "- job_start / job_status / job_send — Run and control long-lived commands without holding one MCP request open",
-  "  · Use job_start for builds, tests, servers, or other commands expected to run longer than about a minute.",
+  "- bash — Execute commands in foreground or background mode",
+  "  · Use the default mode=foreground for normal short commands, searches, git, tests and builds that should return their result directly.",
+  "  · Use mode=background for long builds, tests, servers, or other commands that should return a job id immediately.",
+  "  · Foreground bash uses the configured default timeout when timeout is omitted; background bash has no timeout unless timeout is explicitly provided.",
+  "- job_status / job_send — Inspect and control jobs started by bash mode=background",
+  "  · A remote job remembers its target in the returned jobId; use job_status/job_send with only that jobId.",
   "  · Use job_status to inspect completion and recent output; omit jobId to recover the current job list.",
   "  · Use job_send for exactly one action per call: write stdin or send a signal such as SIGINT/SIGTERM.",
   "",
   "Working directory:",
-  "  · bash runs in the configured defaultCwd; relative tool paths resolve against it.",
-  "  · To work in another directory for one command, use `cd /path && ...` inside bash or use absolute paths with read/write/edit.",
-  "  · Absolute paths are always used as-is. There is no sandbox: all tools can reach any file the local user can access.",
+  "  · Without target, bash runs in the configured defaultCwd and relative file paths resolve against it.",
+  "  · read/write/edit/bash accept an optional target naming an OpenSSH destination or Host alias from ~/.ssh/config.",
+  "  · read/write/edit relative paths use defaultCwd locally or the remote login working directory with target.",
+  "  · bash alone accepts optional cwd for a one-call local or remote working directory.",
+  "  · Absolute paths are always used as-is.",
+  "  · There is no sandbox: all tools can reach files available to the local or selected remote user.",
   "",
   "Environment notes:",
   "  · Truncated output: narrow the range (offset/limit, rg, head/tail) instead of repeating the same call.",
@@ -180,14 +193,15 @@ function shortHash(text: string): string {
 /** Audit only metadata and content hashes so source, secrets, and command credentials are not copied into logs. */
 function auditArgs(name: string, args: any): string {
   const a = args ?? {};
-  if (name === "read") return JSON.stringify({ path: a.path, offset: a.offset, limit: a.limit });
+  if (name === "read") return JSON.stringify({ target: a.target, path: a.path, offset: a.offset, limit: a.limit });
   if (name === "write") {
     const content = typeof a.content === "string" ? a.content : "";
-    return JSON.stringify({ path: a.path, contentBytes: Buffer.byteLength(content), contentHash: shortHash(content) });
+    return JSON.stringify({ target: a.target, path: a.path, contentBytes: Buffer.byteLength(content), contentHash: shortHash(content) });
   }
   if (name === "edit") {
     const edits = Array.isArray(a.edits) ? a.edits : [];
     return JSON.stringify({
+      target: a.target,
       path: a.path,
       editCount: edits.length,
       edits: edits.map((e: any) => {
@@ -202,9 +216,9 @@ function auditArgs(name: string, args: any): string {
       }),
     });
   }
-  if (name === "bash" || name === "job_start") {
+  if (name === "bash") {
     const command = typeof a.command === "string" ? a.command : "";
-    return JSON.stringify({ commandBytes: Buffer.byteLength(command), commandHash: shortHash(command), timeout: a.timeout, cwd: a.cwd });
+    return JSON.stringify({ target: a.target, commandBytes: Buffer.byteLength(command), commandHash: shortHash(command), mode: a.mode, timeout: a.timeout, cwd: a.cwd });
   }
   if (name === "job_status") return JSON.stringify({ jobId: a.jobId });
   if (name === "job_send") {
@@ -220,8 +234,9 @@ function register(
   description: string,
   inputSchema: Record<string, z.ZodType>,
   run: (ctx: T.ToolCtx, args: any) => Promise<T.ToolResult>,
+  outputSchema?: Record<string, z.ZodType>,
 ) {
-  registered[name] = server.registerTool(name, { description, inputSchema }, async (args: any) => {
+  registered[name] = server.registerTool(name, { description, inputSchema, ...(outputSchema ? { outputSchema } : {}) }, async (args: any) => {
     const started = Date.now();
     const cfg = await cfgStore.get(); // Hot reload works because every call fetches the latest config.
     const ctx: T.ToolCtx = { cfg, cwd: cfg.defaultCwd };
@@ -248,6 +263,7 @@ function register(
 
     return {
       content: result.content,
+      ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
       ...(result.isError ? { isError: true } : {}),
     } as any;
   });
@@ -259,28 +275,38 @@ register(
   "read",
   desc0.read,
   {
-    path: z.string().describe("Path to the file to read (relative or absolute)"),
+    target: z.string().optional().describe("Optional SSH target or Host alias from OpenSSH config"),
+    path: z.string().describe("Path to the file to read (local or native remote path)"),
     offset: z.coerce.number().optional().describe("Line number to start reading from (1-indexed)"),
     limit: z.coerce.number().optional().describe("Maximum number of lines to read"),
   },
   (ctx, a) => T.toolRead(ctx, a),
+  {
+    text: z.string().optional(),
+    mimeType: z.string().optional(),
+  },
 );
 
 register(
   "write",
   desc0.write,
   {
-    path: z.string().describe("Path to the file to write (relative or absolute)"),
+    target: z.string().optional().describe("Optional SSH target or Host alias from OpenSSH config"),
+    path: z.string().describe("Path to the file to write (local or native remote path)"),
     content: z.string().describe("Content to write to the file"),
   },
   (ctx, a) => T.toolWrite(ctx, a),
+  {
+    result: z.string(),
+  },
 );
 
 register(
   "edit",
   desc0.edit,
   {
-    path: z.string().describe("Path to the file to edit (relative or absolute)"),
+    target: z.string().optional().describe("Optional SSH target or Host alias from OpenSSH config"),
+    path: z.string().describe("Path to the file to edit (local or native remote path)"),
     edits: z
       .array(
         z.object({
@@ -297,46 +323,76 @@ register(
       ),
   },
   (ctx, a) => T.toolEdit(ctx, a),
+  {
+    result: z.string(),
+  },
 );
 
 register(
   "bash",
   desc0.bash,
   {
+    target: z.string().optional().describe("Optional SSH target or Host alias from OpenSSH config"),
     command: z.string().describe("Shell command to execute"),
-    timeout: z.coerce.number().optional().describe("Timeout in seconds (optional, no default timeout)"),
+    cwd: z.string().optional().describe("Working directory for this call; local without target, remote with target"),
+    mode: z.enum(["foreground", "background"]).optional().describe("Execution mode; defaults to foreground"),
+    timeout: z.coerce.number().optional().describe("Timeout in seconds. Foreground uses the configured default when omitted; background has no timeout when omitted."),
   },
-  (ctx, a) => T.toolBash(ctx, a),
-);
-
-register(
-  "job_start",
-  desc0.job_start,
+  (ctx, a) => a.mode === "background" ? J.startJob(ctx, a) : T.toolBash(ctx, a),
   {
-    command: z.string().describe("Bash command to start in the background"),
-    cwd: z.string().optional().describe("Working directory for the job; relative paths are resolved from defaultCwd"),
+    output: z.string().optional(),
+    jobId: z.string().optional(),
+    logPath: z.string().optional(),
   },
-  (ctx, a) => J.jobStart(ctx, a),
 );
 
 register(
   "job_status",
   desc0.job_status,
   {
-    jobId: z.string().optional().describe("Job id returned by job_start; omit to list all jobs"),
+    jobId: z.string().optional().describe("Job id returned by bash mode=background; omit to list all jobs"),
   },
   (ctx, a) => J.jobStatus(ctx, a),
+  {
+    jobs: z.array(z.object({
+      jobId: z.string(),
+      status: z.enum(["running", "exited", "failed"]),
+      target: z.string().optional(),
+      durationMs: z.number().int().nonnegative(),
+      timeoutSeconds: z.number().int().positive().optional(),
+      timedOut: z.literal(true).optional(),
+    })).optional(),
+    job: z.object({
+      status: z.enum(["running", "exited", "failed"]),
+      target: z.string().optional(),
+      cwd: z.string(),
+      durationMs: z.number().int().nonnegative(),
+      timeoutSeconds: z.number().int().positive().optional(),
+      timedOut: z.literal(true).optional(),
+      exitCode: z.number().int().optional(),
+      signal: z.string().optional(),
+      outputBytes: z.number().int().nonnegative(),
+      logPath: z.string(),
+      logCapped: z.literal(true).optional(),
+      logFailed: z.literal(true).optional(),
+      error: z.string().optional(),
+      tail: z.string(),
+    }).optional(),
+  },
 );
 
 register(
   "job_send",
   desc0.job_send,
   {
-    jobId: z.string().describe("Job id returned by job_start"),
+    jobId: z.string().describe("Job id returned by bash mode=background"),
     data: z.string().optional().describe("Text to write to the job stdin; include a newline when the program expects Enter. Mutually exclusive with signal."),
-    signal: z.string().optional().describe("Unix signal to send to the job process group, for example SIGINT or SIGTERM. Mutually exclusive with data."),
+    signal: z.string().optional().describe("Signal to send to the job, for example SIGINT or SIGTERM. Remote Windows jobs support SIGINT/SIGTERM/SIGKILL as process-tree termination requests. Mutually exclusive with data."),
   },
   (ctx, a) => J.jobSend(ctx, a),
+  {
+    result: z.string(),
+  },
 );
 
 // ---------------------------------------------------------------------------

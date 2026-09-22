@@ -16,6 +16,18 @@ export const AUDIT_PATH = process.env.CODE_MCP_AUDIT ?? `${HOME}/.local/state/co
 export const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR ?? join(tmpdir(), `code-mcp-${process.getuid?.() ?? "user"}`);
 export const OUTPUT_DIR = process.env.CODE_MCP_OUTPUT_DIR ?? join(RUNTIME_DIR, "code-mcp", "output");
 export const JOB_DIR = process.env.CODE_MCP_JOB_DIR ?? join(RUNTIME_DIR, "code-mcp", "jobs");
+export const SSH_DIR = process.env.CODE_MCP_SSH_DIR ?? join(RUNTIME_DIR, "code-mcp", "ssh");
+
+export interface SshConfig {
+  /** Seconds to retain an authenticated SSH ControlMaster after the last foreground call. */
+  idleTimeoutSeconds: number;
+  /** Connection setup timeout passed to the system OpenSSH client. */
+  connectTimeoutSeconds: number;
+  /** Maximum number of cached SSH targets. Idle sessions are evicted first. */
+  maxSessions: number;
+  /** Optional alternate OpenSSH config. Undefined intentionally uses ~/.ssh/config and system defaults. */
+  configFile?: string;
+}
 
 export interface Config {
   /**
@@ -32,6 +44,7 @@ export interface Config {
     /** Hard bash timeout. Commands are terminated after this limit even when the model omits timeout. */
     maxBashTimeoutSeconds: number;
   };
+  ssh: SshConfig;
   auditFile: string;
 }
 
@@ -76,6 +89,7 @@ export async function loadConfig(opts: { strict?: boolean; path?: string } = {})
   const path = opts.path ?? CONFIG_PATH;
   const raw = await readRawConfig(path, strict);
   const l = raw?.limits ?? {};
+  const s = raw?.ssh ?? {};
   const n = (v: unknown, d: number, min: number, max: number) => {
     const x = Number(v);
     return Number.isFinite(x) ? Math.min(Math.max(Math.trunc(x), min), max) : d;
@@ -102,6 +116,14 @@ export async function loadConfig(opts: { strict?: boolean; path?: string } = {})
       // The default timeout must never exceed the hard limit, even when configuration values conflict.
       defaultBashTimeoutSeconds: n(l.defaultBashTimeoutSeconds, Math.min(100, maxBashTimeoutSeconds), 1, maxBashTimeoutSeconds),
       maxBashTimeoutSeconds,
+    },
+    ssh: {
+      idleTimeoutSeconds: n(s.idleTimeoutSeconds, 600, 1, 86_400),
+      connectTimeoutSeconds: n(s.connectTimeoutSeconds, 10, 1, 600),
+      maxSessions: n(s.maxSessions, 8, 1, 64),
+      ...(typeof s.configFile === "string" && s.configFile.trim()
+        ? { configFile: resolve(expandPath(s.configFile)) }
+        : {}),
     },
     auditFile: String(raw?.auditFile ?? AUDIT_PATH),
   };

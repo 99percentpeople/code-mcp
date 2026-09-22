@@ -7,7 +7,7 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun run tests/mcp-e2e-test.ts && bun run tests/lifecycle-test.ts"
+    "test": "bun run tests/mcp-e2e-test.ts && bun run tests/lifecycle-test.ts && bun run tests/ssh-adapter-test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

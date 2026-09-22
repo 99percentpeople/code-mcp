@@ -70,37 +70,44 @@ function section(t: string) {
   console.log(`\n──────── ${t} ────────`);
 }
 
-async function call(name: string, args: any = {}): Promise<{ text: string; isError: boolean; blocks: any[] }> {
+async function call(name: string, args: any = {}): Promise<{ text: string; isError: boolean; blocks: any[]; structured: any }> {
   const r: any = await client.callTool({ name, arguments: args }, undefined, { timeout: 120000 });
   const blocks = r.content ?? [];
   const text = blocks.filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
-  return { text, isError: !!r.isError, blocks };
+  return { text, isError: !!r.isError, blocks, structured: r.structuredContent ?? null };
 }
 
 const disk = (p: string) => readFile(`${WS}/${p}`, "utf8");
 
 // ---------------------------------------------------------------------------
-section("Tool surface: 4 coding tools + 3 job tools");
+section("Tool surface: 4 coding tools + 2 job-control tools");
 const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
 console.log("Tools:", names.join(", "));
-check("exactly 7 tools", tools.length === 7);
+check("exactly 6 tools", tools.length === 6);
 check(
-  "tool names are read/write/edit/bash + job_start/job_status/job_send",
-  JSON.stringify(names) === JSON.stringify(["bash", "edit", "job_send", "job_start", "job_status", "read", "write"]),
+  "tool names are read/write/edit/bash + job_status/job_send",
+  JSON.stringify(names) === JSON.stringify(["bash", "edit", "job_send", "job_status", "read", "write"]),
 );
-check("cd/job_kill are not exposed", !names.includes("cd") && !names.includes("job_kill"));
+check("cd/job_start/job_kill are not exposed", !names.includes("cd") && !names.includes("job_start") && !names.includes("job_kill"));
 
 const byName = Object.fromEntries(tools.map((t) => [t.name, t as any]));
-check("read parameters are path/offset/limit", JSON.stringify(Object.keys(byName.read.inputSchema.properties).sort()) === JSON.stringify(["limit", "offset", "path"]));
-check("bash parameters are command/timeout", JSON.stringify(Object.keys(byName.bash.inputSchema.properties).sort()) === JSON.stringify(["command", "timeout"]));
-check("edit parameters are path/edits", JSON.stringify(Object.keys(byName.edit.inputSchema.properties).sort()) === JSON.stringify(["edits", "path"]));
-check("job_start parameters are command/cwd", JSON.stringify(Object.keys(byName.job_start.inputSchema.properties).sort()) === JSON.stringify(["command", "cwd"]));
+check("read parameters include optional SSH target", JSON.stringify(Object.keys(byName.read.inputSchema.properties).sort()) === JSON.stringify(["limit", "offset", "path", "target"]));
+check("write parameters include optional SSH target", JSON.stringify(Object.keys(byName.write.inputSchema.properties).sort()) === JSON.stringify(["content", "path", "target"]));
+check("bash parameters include target/cwd/mode/timeout", JSON.stringify(Object.keys(byName.bash.inputSchema.properties).sort()) === JSON.stringify(["command", "cwd", "mode", "target", "timeout"]));
+check("edit parameters include optional SSH target", JSON.stringify(Object.keys(byName.edit.inputSchema.properties).sort()) === JSON.stringify(["edits", "path", "target"]));
 check("job_status has optional jobId", JSON.stringify(Object.keys(byName.job_status.inputSchema.properties)) === JSON.stringify(["jobId"]));
+check("every tool declares an output schema", tools.every((tool: any) => tool.outputSchema?.type === "object"));
+check("read output schema mirrors model-visible Pi content", JSON.stringify(Object.keys(byName.read.outputSchema?.properties ?? {}).sort()) === JSON.stringify(["mimeType", "text"]));
+check("write output schema exposes only the model-visible result text", JSON.stringify(Object.keys(byName.write.outputSchema?.properties ?? {})) === JSON.stringify(["result"]));
+check("edit output schema exposes only the model-visible result text", JSON.stringify(Object.keys(byName.edit.outputSchema?.properties ?? {})) === JSON.stringify(["result"]));
+check("bash output schema keeps foreground output and generated background ids only", JSON.stringify(Object.keys(byName.bash.outputSchema?.properties ?? {}).sort()) === JSON.stringify(["jobId", "logPath", "output"]));
+check("job_status declares structured output schema", JSON.stringify(Object.keys(byName.job_status.outputSchema?.properties ?? {}).sort()) === JSON.stringify(["job", "jobs"]));
+check("job_send output schema exposes only result text", JSON.stringify(Object.keys(byName.job_send.outputSchema?.properties ?? {})) === JSON.stringify(["result"]));
 check("job_send parameters are jobId/data/signal", JSON.stringify(Object.keys(byName.job_send.inputSchema.properties).sort()) === JSON.stringify(["data", "jobId", "signal"]));
 check("read description includes 2000 lines or 50KB", byName.read.description.includes("2000 lines or 50KB"));
-check("bash description includes configured working directory", byName.bash.description.includes("configured working directory"));
-check("edit description matches pi", byName.edit.description.startsWith("Edit a single file using exact text replacement."));
+check("bash description mentions SSH targets", byName.bash.description.includes("SSH target"));
+check("edit description preserves exact-replacement semantics", byName.edit.description.includes("exact text replacement"));
 
 // ---------------------------------------------------------------------------
 section("Working directory has no cross-call state");
@@ -115,10 +122,14 @@ check("the next call starts from defaultCwd again", pwdAfter.text.includes(WS) &
 const rdRel = await call("read", { path: "sub/inner.txt" });
 check("read resolves relative paths against defaultCwd", !rdRel.isError && rdRel.text.includes("inner-content"));
 
+const bashCwd = await call("bash", { cwd: "sub", command: "pwd -P" });
+check("bash cwd resolves relative to defaultCwd", !bashCwd.isError && bashCwd.text.includes(`${WS}/sub`));
+
 // ---------------------------------------------------------------------------
 section("read");
 const rd = await call("read", { path: "src/hello.ts" });
 check("read returns file contents", rd.text.includes("export const hello = 1;"));
+check("read returns only primary text when not truncated", rd.structured?.text?.includes("export const hello = 1;") && Object.keys(rd.structured ?? {}).join(",") === "text");
 await writeFile(`${WS}/src/many.txt`, Array.from({ length: 50 }, (_, i) => `line-${i + 1}`).join("\n") + "\n");
 await writeFile(`${WS}/src/big.txt`, Array.from({ length: 3000 }, (_, i) => `${i + 1}`).join("\n") + "\n");
 const rd2 = await call("read", { path: "src/many.txt", offset: 10, limit: 5 });
@@ -139,6 +150,8 @@ const big = await call("read", { path: "src/big.txt" });
 check("reports Showing lines 1-2000 of 3000", /\[Showing lines 1-2000 of 3000\. Use offset=2001 to continue\.\]/.test(big.text));
 const bigTail = await call("read", { path: "src/big.txt", offset: 2998 });
 check("continuation reaches the end", bigTail.text.includes("3000"));
+const absReadSamePath = await call("read", { path: `${WS}/src/hello.ts` });
+check("absolute read also avoids path metadata", Object.keys(absReadSamePath.structured ?? {}).join(",") === "text");
 
 section("read images as attachments");
 // 1x1 PNG
@@ -149,12 +162,14 @@ const png = Buffer.from(
 await writeFile(`${WS}/dot.png`, png);
 const rdImg = await call("read", { path: "dot.png" });
 check("returns an image block", rdImg.blocks.some((b: any) => b.type === "image" && b.mimeType === "image/png"));
+check("image read returns only MIME metadata", rdImg.structured?.mimeType === "image/png" && Object.keys(rdImg.structured ?? {}).join(",") === "mimeType");
 
 // ---------------------------------------------------------------------------
 section("write");
 const wr = await call("write", { path: "src/new.ts", content: "export const x = 1;\n" });
 console.log(wr.text);
 check("creates a new file", !wr.isError && (await disk("src/new.ts")) === "export const x = 1;\n");
+check("write returns only concise model-visible result text", typeof wr.structured?.result === "string" && wr.structured.result.includes("Wrote") && Object.keys(wr.structured ?? {}).join(",") === "result");
 await call("write", { path: "deep/a/b.txt", content: "nested\n" });
 check("creates parent directories automatically", (await disk("deep/a/b.txt")) === "nested\n");
 
@@ -163,6 +178,7 @@ section("edit — basics and exact pi-compatible error messages");
 await writeFile(`${WS}/src/e.txt`, "alpha\nbeta\ngamma\n");
 const e1 = await call("edit", { path: "src/e.txt", edits: [{ oldText: "beta", newText: "BETA" }] });
 check("single replacement succeeds", !e1.isError && (await disk("src/e.txt")) === "alpha\nBETA\ngamma\n");
+check("edit returns only concise model-visible result text", typeof e1.structured?.result === "string" && e1.structured.result.includes("1 replacement(s) applied") && Object.keys(e1.structured ?? {}).join(",") === "result");
 
 const e2 = await call("edit", { path: "src/e.txt", edits: [{ oldText: "zzz", newText: "x" }] });
 check("not found → exact pi error message",
@@ -219,7 +235,7 @@ await writeFile(`${WS}/src/fz.txt`, "const s = \u2018hello\u2019;\nUNRELATED   \
 const fz = await call("edit", { path: "src/fz.txt", edits: [{ oldText: "const s = 'hello';", newText: "const s = 'world';" }] });
 console.log(fz.text);
 const fzDisk = await disk("src/fz.txt");
-check("smart quotes can be matched fuzzily", !fz.isError && fzDisk.includes("'world'"));
+check("smart quotes can be matched fuzzily", !fz.isError && fzDisk.includes("'world'") && fz.structured?.result?.includes("fuzzy match used"));
 check("fuzzy matching preserves unrelated trailing spaces", fzDisk.includes("UNRELATED   \n"));
 check("fuzzy matching preserves unrelated smart quotes", fzDisk.includes("const q = \u201ckeep\u201d;"));
 
@@ -243,6 +259,7 @@ section("bash");
 const b1 = await call("bash", { command: "echo hello && ls src | head -3" });
 console.log(b1.text);
 check("stdout is returned", !b1.isError && b1.text.includes("hello"));
+check("foreground bash keeps primary output but omits echoed execution inputs", !b1.isError && b1.structured?.output?.includes("hello") && !("cwd" in (b1.structured ?? {})) && !("target" in (b1.structured ?? {})) && !("jobId" in (b1.structured ?? {})));
 const b2 = await call("bash", { command: "echo oops >&2; exit 3" });
 console.log(b2.text);
 check("non-zero exit code is marked as an error", b2.isError && b2.text.includes("Exit code: 3"));
@@ -253,6 +270,7 @@ const b3 = await call("bash", { command: "seq 1 3000" });
 console.log(b3.text.slice(-320));
 const m = b3.text.match(/Full output \([^)]+\) saved to (\S+) —/);
 check("returns the full-output file path", !!m);
+check("truncated bash exposes only model-visible output text", b3.structured?.output?.includes("3000") && b3.structured?.output?.includes("Full output") && Object.keys(b3.structured ?? {}).join(",") === "output");
 if (m) {
   const saved = m[1]!;
   const rdSaved = await call("read", { path: saved });
@@ -294,7 +312,7 @@ check("bash can access outside the workspace", !rootList.isError && rootList.tex
 section("bash — timeout parameter and process-tree termination");
 const t1 = await call("bash", { command: "sleep 5", timeout: 1 });
 console.log(t1.text);
-check("timeout takes effect", t1.isError && t1.text.includes("timed out after 1s"));
+check("timeout takes effect", t1.isError && t1.text.includes("timed out after 1s") && t1.structured?.output?.includes("timed out after 1s") && Object.keys(t1.structured ?? {}).join(",") === "output");
 const survivor = `${SCRATCH}/timeout-child-survived.txt`;
 const t2 = await call("bash", { command: `(sleep 2; echo survived > ${survivor}) & sleep 10`, timeout: 1 });
 check("timeout also triggers with background child processes", t2.isError && t2.text.includes("timed out after 1s"));
@@ -303,20 +321,21 @@ check("background child does not survive after timeout", !(await exists(survivor
 
 section("jobs — async long-running tasks, status, stdin, and signals");
 const emptyJobs = await call("job_status", {});
-check("job_status lists jobs when id is omitted", !emptyJobs.isError && emptyJobs.text.includes("No background jobs"));
-const j1 = await call("job_start", { command: "echo JOB-START; sleep 1; echo JOB-END" });
-const j1Id = j1.text.match(/Started (j[A-Za-z0-9_-]{7})/)?.[1];
-check("job_start immediately returns an 8-character short job id", !j1.isError && j1Id?.length === 8);
+check("job_status lists jobs when id is omitted", !emptyJobs.isError && Array.isArray(emptyJobs.structured?.jobs) && emptyJobs.structured.jobs.length === 0 && !("job" in (emptyJobs.structured ?? {})));
+check("job_status text content is JSON", (() => { try { const parsed = JSON.parse(emptyJobs.text); return Array.isArray(parsed.jobs) && !("job" in parsed); } catch { return false; } })());
+const j1 = await call("bash", { mode: "background", command: "echo JOB-START; sleep 1; echo JOB-END" });
+const j1Id = j1.structured?.jobId as string | undefined;
+check("background bash returns only generated job metadata", !j1.isError && j1Id?.length === 8 && typeof j1.structured?.logPath === "string" && Object.keys(j1.structured ?? {}).sort().join(",") === "jobId,logPath");
 if (j1Id) {
   const listJobs = await call("job_status", {});
-  check("job_status list contains the started job", listJobs.text.includes(j1Id));
+  check("job_status list contains the started job without internal pid", listJobs.structured?.jobs?.some((job: any) => job.jobId === j1Id && !("pid" in job)));
   const s1 = await call("job_status", { jobId: j1Id });
-  check("job_status can inspect a running job", !s1.isError && s1.text.includes(`job: ${j1Id}`));
+  check("job_status can inspect a running job without echoing jobId", !s1.isError && s1.structured?.job?.status === "running" && !("jobId" in (s1.structured?.job ?? {})) && !("jobs" in (s1.structured ?? {})));
   await new Promise((r) => setTimeout(r, 1300));
   const s2 = await call("job_status", { jobId: j1Id });
-  check("completed long-running job records exitCode=0", !s2.isError && s2.text.includes("status: exited") && s2.text.includes("exitCode: 0"));
-  check("job_status tail contains the true end", s2.text.includes("JOB-END"));
-  const logPath = s2.text.match(/^log: (.+)$/m)?.[1];
+  check("completed long-running job records exitCode=0 without internal pid fields", !s2.isError && s2.structured?.job?.status === "exited" && s2.structured?.job?.exitCode === 0 && !("pid" in (s2.structured?.job ?? {})) && !("transportPid" in (s2.structured?.job ?? {})));
+  check("job_status tail contains the true end", s2.structured?.job?.tail?.includes("JOB-END"));
+  const logPath = s2.structured?.job?.logPath as string | undefined;
   check("job log path exists", !!logPath && (await exists(logPath)));
   if (logPath) {
     check("job log uses the dedicated temporary directory", logPath.startsWith(`${SCRATCH}/jobs/`));
@@ -325,48 +344,64 @@ if (j1Id) {
   }
 }
 
-const j2 = await call("job_start", { command: "read line; echo GOT:$line; sleep 30" });
-const j2Id = j2.text.match(/Started (j[A-Za-z0-9_-]{7})/)?.[1];
+const j2 = await call("bash", { mode: "background", command: "read line; echo GOT:$line; sleep 30" });
+const j2Id = j2.structured?.jobId as string | undefined;
 check("interactive job starts successfully", !j2.isError && !!j2Id);
 if (j2Id) {
   const invalidBoth = await call("job_send", { jobId: j2Id, data: "x\n", signal: "SIGINT" });
   check("job_send requires exactly one of data/signal", invalidBoth.isError && invalidBoth.text.includes("exactly one"));
   const sendData = await call("job_send", { jobId: j2Id, data: "hello-job\n" });
-  check("job_send can write stdin", !sendData.isError && sendData.text.includes("stdin"));
-  await new Promise((r) => setTimeout(r, 200));
-  const s3 = await call("job_status", { jobId: j2Id });
-  check("stdin data appears in job output", s3.text.includes("GOT:hello-job"));
+  check("job_send can write stdin with concise model-visible result", !sendData.isError && sendData.structured?.result?.includes("stdin") && Object.keys(sendData.structured ?? {}).join(",") === "result");
+  let s3 = await call("job_status", { jobId: j2Id });
+  const stdinDeadline = Date.now() + 2000;
+  while (!s3.structured?.job?.tail?.includes("GOT:hello-job") && Date.now() < stdinDeadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    s3 = await call("job_status", { jobId: j2Id });
+  }
+  check("stdin data appears in job output", s3.structured?.job?.tail?.includes("GOT:hello-job"));
   const sendSignal = await call("job_send", { jobId: j2Id, signal: "SIGTERM" });
-  check("job_send can send a signal", !sendSignal.isError && sendSignal.text.includes("SIGTERM"));
+  check("job_send can send a signal with concise model-visible result", !sendSignal.isError && sendSignal.structured?.result?.includes("SIGTERM") && Object.keys(sendSignal.structured ?? {}).join(",") === "result");
   await new Promise((r) => setTimeout(r, 300));
   const s4 = await call("job_status", { jobId: j2Id });
-  check("job exits after signal", s4.text.includes("status: exited") && s4.text.includes("signal: SIGTERM"));
+  check("job exits after signal", s4.structured?.job?.status === "exited" && s4.structured?.job?.signal === "SIGTERM");
 }
 
 // Process state follows `exit`, not stdio `close`: the grandchild keeps inherited stdout open.
-const j3 = await call("job_start", {
+const j3 = await call("bash", {
+  mode: "background",
   command: `python3 -c 'import subprocess; subprocess.Popen(["sleep","3"]); print("PARENT-EXIT")'`,
 });
-const j3Id = j3.text.match(/Started (j[A-Za-z0-9_-]{7})/)?.[1];
+const j3Id = j3.structured?.jobId as string | undefined;
 check("job with a descendant inheriting stdio starts successfully", !j3.isError && !!j3Id);
 if (j3Id) {
   await new Promise((r) => setTimeout(r, 300));
   const s5 = await call("job_status", { jobId: j3Id });
-  check("parent exit marks the job exited without waiting for stdio close", s5.text.includes("status: exited") && s5.text.includes("exitCode: 0"));
+  check("parent exit marks the job exited without waiting for stdio close", s5.structured?.job?.status === "exited" && s5.structured?.job?.exitCode === 0);
 }
 
-const j4 = await call("job_start", {
+const j4 = await call("bash", {
+  mode: "background",
   command: `python3 -c 'import sys; sys.stdout.write("x"*(17*1024*1024)); sys.stdout.write("\\nJOB-CAP-END\\n")'`,
 });
-const j4Id = j4.text.match(/Started (j[A-Za-z0-9_-]{7})/)?.[1];
+const j4Id = j4.structured?.jobId as string | undefined;
 check("large-output job starts successfully", !j4.isError && !!j4Id);
 if (j4Id) {
   await new Promise((r) => setTimeout(r, 1000));
   const s6 = await call("job_status", { jobId: j4Id });
-  check("job full-log cap is 16MB", s6.text.includes("capped at 16.0MB"));
-  check("job retains the true tail after hitting the log cap", s6.text.includes("JOB-CAP-END"));
-  const logPath = s6.text.match(/^log: (.+)$/m)?.[1];
+  check("job full-log cap is 16MB", s6.structured?.job?.logCapped === true);
+  check("job retains the true tail after hitting the log cap", s6.structured?.job?.tail?.includes("JOB-CAP-END"));
+  const logPath = s6.structured?.job?.logPath as string | undefined;
   if (logPath) check("job log file does not exceed 16MB", (await stat(logPath)).size === 16 * 1024 * 1024);
+}
+
+const j5 = await call("bash", { mode: "background", command: "sleep 30", timeout: 1 });
+const j5Id = j5.structured?.jobId as string | undefined;
+check("background bash does not echo explicit timeout", !j5.isError && !!j5Id && !("timeoutSeconds" in (j5.structured ?? {})));
+if (j5Id) {
+  await new Promise((r) => setTimeout(r, 1400));
+  const s7 = await call("job_status", { jobId: j5Id });
+  check("background timeout terminates the job", s7.structured?.job?.status === "exited");
+  check("background timeout is recorded", s7.structured?.job?.timeoutSeconds === 1 && s7.structured?.job?.timedOut === true);
 }
 
 section("Operations outside the workspace (no sandbox)");

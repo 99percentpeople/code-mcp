@@ -14,6 +14,7 @@ export interface TextEdit {
   newText: string;
 }
 
+
 /**
  * Fuzzy normalization lets visually identical text with different bytes still match.
  * Models commonly reproduce smart quotes, NBSPs, or dashes with different code points.

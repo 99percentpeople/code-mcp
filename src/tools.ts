@@ -8,9 +8,10 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { OUTPUT_DIR, type Config } from "./config.ts";
 import { applyEdits, type TextEdit } from "./edit-diff.ts";
+import { sshSessions } from "./ssh/session-manager.ts";
 import { formatSize, truncateHead, truncateTail } from "./truncate.ts";
 
 /** Files larger than this are not read fully into memory; inspect them with bash head/tail/rg instead. */
@@ -29,6 +30,7 @@ const IMAGE_MIME: Record<string, string> = {
 export type Block = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export interface ToolResult {
   content: Block[];
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -38,22 +40,51 @@ export interface ToolCtx {
   cwd: string;
 }
 
-const ok = (text: string): ToolResult => ({ content: [{ type: "text", text }] });
 const err = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+const structured = (text: string, data: Record<string, unknown>, isError = false): ToolResult => ({
+  content: [{ type: "text", text }],
+  structuredContent: data,
+  ...(isError ? { isError: true } : {}),
+});
+
+function targetFrom(args: any): string | undefined {
+  if (typeof args?.target !== "string") return undefined;
+  const target = args.target.trim();
+  return target || undefined;
+}
+
+function cwdFrom(args: any): string | undefined {
+  if (typeof args?.cwd !== "string") return undefined;
+  const cwd = args.cwd.trim();
+  return cwd || undefined;
+}
+
+function localCwd(ctx: ToolCtx, args: any): string {
+  const requested = cwdFrom(args);
+  if (!requested) return ctx.cwd;
+  return isAbsolute(requested) ? resolve(requested) : resolve(ctx.cwd, requested);
+}
+
+function remoteFailure(target: string, error: unknown): ToolResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return err(`SSH target ${target}: ${message}`);
+}
 
 /**
  * If the workspace does not exist, fail immediately with a clear error.
  * Otherwise bash may report the misleading `posix_spawn 'bash' ENOENT`, while read/write/edit
  * can report `File not found` for relative paths and cause pointless retries.
  */
-async function workspaceProblem(ctx: ToolCtx): Promise<string | null> {
-  const st = await stat(ctx.cwd).catch(() => null);
+async function workspaceProblem(ctx: ToolCtx, workspace = ctx.cwd): Promise<string | null> {
+  const st = await stat(workspace).catch(() => null);
   if (st?.isDirectory()) return null;
+  const hint = workspace === ctx.cwd
+    ? 'Fix the "defaultCwd" value in the server config (a leading ~ and $HOME are expanded).'
+    : "Choose an existing cwd or omit cwd to use defaultCwd.";
   return (
-    `Working directory does not exist: ${ctx.cwd}\n` +
-    `Relative file paths resolve against it and bash runs there. ` +
-    `Fix the "defaultCwd" value in the server config (a leading ~ and $HOME are expanded, but the ` +
-    `directory must exist). Absolute paths in read/write/edit remain usable.`
+    `Working directory does not exist: ${workspace}\n` +
+    `Relative file paths resolve against it and bash runs there. ${hint} ` +
+    `Absolute paths in read/write/edit remain usable.`
   );
 }
 
@@ -255,87 +286,138 @@ function runMerged(
   });
 }
 
-// ---------------------------------------------------------------------------
-// read
-// ---------------------------------------------------------------------------
-export async function toolRead(ctx: ToolCtx, args: any): Promise<ToolResult> {
-  const { cfg, cwd } = ctx;
-  const p = String(args?.path ?? "");
-  if (!p) return err("path must not be empty.");
-  if (!isAbsolute(p)) {
-    const bad = await workspaceProblem(ctx);
-    if (bad) return err(bad);
-  }
-  const { abs, display } = resolvePath(cwd, p);
-
-  const st = await stat(abs).catch(() => null);
-  if (!st) return err(`File not found: ${p}`);
-  if (st.isDirectory()) return err(`${p} is a directory. Use bash with ls to list it.`);
-
-  const mime = IMAGE_MIME[extname(abs).toLowerCase()];
-  if (mime) {
-    if (st.size > cfg.limits.maxImageBytes)
-      return err(`Image too large: ${formatSize(st.size)} exceeds the ${formatSize(cfg.limits.maxImageBytes)} limit.`);
-    const data = (await readFile(abs)).toString("base64");
-    return {
-      content: [
-        { type: "text", text: `Image: ${display} (${formatSize(st.size)}, ${mime})` },
-        { type: "image", data, mimeType: mime },
-      ],
-    };
-  }
-
-  if (st.size > MAX_READ_FILE_BYTES)
-    return err(
-      `${p} is ${formatSize(st.size)}, too large to read whole. Use bash with rg/head/tail to inspect it, or read a specific line range.`,
-    );
-
-  const buf = await readFile(abs);
-  if (buf.subarray(0, 8192).includes(0)) return err(`${p} appears to be binary (${formatSize(st.size)}).`);
+function formatTextRead(
+  cfg: Config,
+  args: any,
+  sourcePath: string,
+  display: string,
+  size: number,
+  buf: Buffer,
+): ToolResult {
+  if (buf.subarray(0, 8192).includes(0)) return err(`${sourcePath} appears to be binary (${formatSize(size)}).`);
 
   const text = buf.toString("utf8");
   const allLines = text.split("\n");
   const totalLines = text.endsWith("\n") ? allLines.length - 1 : allLines.length;
-
   const startLine = Math.max(1, Math.trunc(Number(args?.offset ?? 1)) || 1);
   const rawLimit = Number(args?.limit);
   const userLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.trunc(rawLimit) : undefined;
 
-  if (startLine > totalLines) return ok(`[${display} has ${totalLines} line(s); offset=${startLine} is past the end.]`);
+  if (startLine > totalLines) {
+    const out = `[${display} has ${totalLines} line(s); offset=${startLine} is past the end.]`;
+    return structured(out, { text: out });
+  }
 
   const sliceStart = startLine - 1;
-  // Do not pre-slice by maxLines: when the slice lands exactly on the limit, truncateHead would not
-  // consider it truncated, silently dropping later content without a continuation hint. Slice only by the explicit user limit first.
   const sliceEnd = userLimit !== undefined ? sliceStart + userLimit : allLines.length;
   const sliceLines = allLines.slice(sliceStart, sliceEnd);
   const tr = truncateHead(sliceLines.join("\n"), { maxLines: cfg.limits.maxLines, maxBytes: cfg.limits.maxBytes });
 
-  // Because truncateHead never returns partial lines, an oversized single line can produce zero output lines.
-  // Do not suggest retrying with the same offset in that case or the model could enter an infinite continuation loop.
   if (tr.truncated && tr.outputLines === 0) {
     const lineBytes = Buffer.byteLength(sliceLines[0] ?? "", "utf8");
     return err(
       `Line ${startLine} in ${display} is ${formatSize(lineBytes)}, exceeding the ${formatSize(cfg.limits.maxBytes)} per-read byte limit. ` +
-        `read does not return partial lines; use bash with byte-oriented tools (for example head -c, tail -c, or cut) to inspect it.`,
+        "read does not return partial lines; use bash with byte-oriented tools (for example head -c, tail -c, or cut) to inspect it.",
     );
   }
 
   let out = tr.content;
   const shownStart = startLine;
   const shownEnd = startLine + Math.max(tr.outputLines, 0) - 1;
-
+  let nextOffset: number | null = null;
   if (tr.truncated) {
-    const nextOffset = shownEnd + 1;
+    nextOffset = shownEnd + 1;
     out +=
       tr.truncatedBy === "lines"
         ? `\n\n[Showing lines ${shownStart}-${shownEnd} of ${totalLines}. Use offset=${nextOffset} to continue.]`
         : `\n\n[Showing lines ${shownStart}-${shownEnd} of ${totalLines} (${formatSize(cfg.limits.maxBytes)} limit). Use offset=${nextOffset} to continue.]`;
   } else if (userLimit !== undefined && sliceStart + userLimit < totalLines) {
     const remaining = totalLines - (sliceStart + userLimit);
-    out += `\n\n[${remaining} more lines in file. Use offset=${sliceStart + userLimit + 1} to continue.]`;
+    nextOffset = sliceStart + userLimit + 1;
+    out += `\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+  }
+  return structured(out, { text: out });
+}
+
+// ---------------------------------------------------------------------------
+// read
+// ---------------------------------------------------------------------------
+export async function toolRead(ctx: ToolCtx, args: any): Promise<ToolResult> {
+  const { cfg, cwd } = ctx;
+  const p = String(args?.path ?? "");
+  const target = targetFrom(args);
+  if (!p) return err("path must not be empty.");
+
+  if (target) {
+    let lease: Awaited<ReturnType<typeof sshSessions.acquire>> | undefined;
+    try {
+      lease = await sshSessions.acquire(target, cfg.ssh);
+      const { adapter } = lease;
+      const resolved = adapter.resolvePath(p);
+      const st = await adapter.stat(p);
+      if (!st.exists) return err(`File not found: ${p}`);
+      if (st.isDirectory) return err(`${p} is a directory. Use bash with ls to list it.`);
+      const extension = adapter.workspace.platform === "windows"
+        ? win32.extname(resolved.native)
+        : extname(resolved.native);
+      const mime = IMAGE_MIME[extension.toLowerCase()];
+      if (mime) {
+        if (st.size > cfg.limits.maxImageBytes) {
+          return err(`Image too large: ${formatSize(st.size)} exceeds the ${formatSize(cfg.limits.maxImageBytes)} limit.`);
+        }
+        const data = (await adapter.readFile(p, st.size + 4096)).toString("base64");
+        return {
+          content: [
+            { type: "text", text: `Image: ${resolved.display} (${formatSize(st.size)}, ${mime})` },
+            { type: "image", data, mimeType: mime },
+          ],
+          structuredContent: { mimeType: mime },
+        };
+      }
+      if (st.size > MAX_READ_FILE_BYTES) {
+        return err(
+          `${p} is ${formatSize(st.size)}, too large to read whole. Use bash with rg/head/tail to inspect it, or read a specific line range.`,
+        );
+      }
+      const buf = await adapter.readFile(p, st.size + 4096);
+      return formatTextRead(cfg, args, p, resolved.display, st.size, buf);
+    } catch (error) {
+      return remoteFailure(target, error);
+    } finally {
+      lease?.release();
+    }
   }
 
-  return ok(out);
+  if (!isAbsolute(p)) {
+    const bad = await workspaceProblem(ctx);
+    if (bad) return err(bad);
+  }
+  const { abs, display } = resolvePath(cwd, p);
+  const st = await stat(abs).catch(() => null);
+  if (!st) return err(`File not found: ${p}`);
+  if (st.isDirectory()) return err(`${p} is a directory. Use bash with ls to list it.`);
+
+  const mime = IMAGE_MIME[extname(abs).toLowerCase()];
+  if (mime) {
+    if (st.size > cfg.limits.maxImageBytes) {
+      return err(`Image too large: ${formatSize(st.size)} exceeds the ${formatSize(cfg.limits.maxImageBytes)} limit.`);
+    }
+    const data = (await readFile(abs)).toString("base64");
+    return {
+      content: [
+        { type: "text", text: `Image: ${display} (${formatSize(st.size)}, ${mime})` },
+        { type: "image", data, mimeType: mime },
+      ],
+      structuredContent: { mimeType: mime },
+    };
+  }
+
+  if (st.size > MAX_READ_FILE_BYTES) {
+    return err(
+      `${p} is ${formatSize(st.size)}, too large to read whole. Use bash with rg/head/tail to inspect it, or read a specific line range.`,
+    );
+  }
+  return formatTextRead(cfg, args, p, display, st.size, await readFile(abs));
 }
 
 // ---------------------------------------------------------------------------
@@ -344,25 +426,46 @@ export async function toolRead(ctx: ToolCtx, args: any): Promise<ToolResult> {
 export async function toolWrite(ctx: ToolCtx, args: any): Promise<ToolResult> {
   const { cfg, cwd } = ctx;
   const p = String(args?.path ?? "");
+  const target = targetFrom(args);
   const content = typeof args?.content === "string" ? args.content : null;
   if (!p) return err("path must not be empty.");
   if (content === null) return err("content must be a string.");
+
+  const buf = Buffer.from(content, "utf8");
+  if (buf.length > cfg.limits.maxWriteBytes) {
+    return err(`Content too large: ${formatSize(buf.length)} exceeds the ${formatSize(cfg.limits.maxWriteBytes)} limit.`);
+  }
+
+  if (target) {
+    let lease: Awaited<ReturnType<typeof sshSessions.acquire>> | undefined;
+    try {
+      lease = await sshSessions.acquire(target, cfg.ssh);
+      const { adapter } = lease;
+      const resolved = adapter.resolvePath(p);
+      const existing = await adapter.stat(p);
+      if (existing.exists && existing.isDirectory) return err(`${p} is a directory.`);
+      await adapter.writeFile(p, buf);
+      const text = `Wrote ${resolved.display} (${formatSize(buf.length)}).`;
+      return structured(text, { result: text });
+    } catch (error) {
+      return remoteFailure(target, error);
+    } finally {
+      lease?.release();
+    }
+  }
+
   if (!isAbsolute(p)) {
     const bad = await workspaceProblem(ctx);
     if (bad) return err(bad);
   }
-
-  const buf = Buffer.from(content, "utf8");
-  if (buf.length > cfg.limits.maxWriteBytes)
-    return err(`Content too large: ${formatSize(buf.length)} exceeds the ${formatSize(cfg.limits.maxWriteBytes)} limit.`);
-
   const { abs, display } = resolvePath(cwd, p);
   const existing = await stat(abs).catch(() => null);
   if (existing?.isDirectory()) return err(`${p} is a directory.`);
 
   await mkdir(dirname(abs), { recursive: true });
   await writeFile(abs, buf);
-  return ok(`Wrote ${display} (${formatSize(buf.length)}).`);
+  const text = `Wrote ${display} (${formatSize(buf.length)}).`;
+  return structured(text, { result: text });
 }
 
 // ---------------------------------------------------------------------------
@@ -371,9 +474,44 @@ export async function toolWrite(ctx: ToolCtx, args: any): Promise<ToolResult> {
 export async function toolEdit(ctx: ToolCtx, args: any): Promise<ToolResult> {
   const { cfg, cwd } = ctx;
   const p = String(args?.path ?? "");
+  const target = targetFrom(args);
   const edits: TextEdit[] = Array.isArray(args?.edits) ? args.edits : [];
   if (!p) return err("path must not be empty.");
   if (edits.length === 0) return err("edits must be a non-empty array of {oldText, newText} objects.");
+
+  if (target) {
+    let lease: Awaited<ReturnType<typeof sshSessions.acquire>> | undefined;
+    try {
+      lease = await sshSessions.acquire(target, cfg.ssh);
+      const { adapter } = lease;
+      const resolved = adapter.resolvePath(p);
+      const st = await adapter.stat(p);
+      if (!st.exists) return err(`File not found: ${p}. Use write to create a new file.`);
+      if (st.isDirectory) return err(`${p} is a directory.`);
+      if (st.size > MAX_READ_FILE_BYTES) return err(`${p} is ${formatSize(st.size)}, too large to edit safely.`);
+
+      const raw = (await adapter.readFile(p, st.size + 4096)).toString("utf8");
+      let result: { content: string; usedFuzzy: boolean };
+      try {
+        result = applyEdits(raw, edits, resolved.display);
+      } catch (error) {
+        return err((error as Error).message);
+      }
+
+      const outBytes = Buffer.byteLength(result.content, "utf8");
+      if (outBytes > cfg.limits.maxWriteBytes) {
+        return err(`Edited result would be ${formatSize(outBytes)}, exceeding the ${formatSize(cfg.limits.maxWriteBytes)} limit.`);
+      }
+      await adapter.writeFile(p, result.content);
+      const text = `Edited ${resolved.display}: ${edits.length} replacement(s) applied${result.usedFuzzy ? " (fuzzy match used)" : ""}.`;
+      return structured(text, { result: text });
+    } catch (error) {
+      return remoteFailure(target, error);
+    } finally {
+      lease?.release();
+    }
+  }
+
   if (!isAbsolute(p)) {
     const bad = await workspaceProblem(ctx);
     if (bad) return err(bad);
@@ -386,31 +524,30 @@ export async function toolEdit(ctx: ToolCtx, args: any): Promise<ToolResult> {
   if (st.size > MAX_READ_FILE_BYTES) return err(`${p} is ${formatSize(st.size)}, too large to edit safely.`);
 
   const raw = (await readFile(abs)).toString("utf8");
-
   let result: { content: string; usedFuzzy: boolean };
   try {
     result = applyEdits(raw, edits, display);
   } catch (e) {
-    // applyEdits throws the exact pi-compatible error message.
     return err((e as Error).message);
   }
 
   const outBytes = Buffer.byteLength(result.content, "utf8");
-  if (outBytes > cfg.limits.maxWriteBytes)
+  if (outBytes > cfg.limits.maxWriteBytes) {
     return err(`Edited result would be ${formatSize(outBytes)}, exceeding the ${formatSize(cfg.limits.maxWriteBytes)} limit.`);
-
+  }
   await writeFile(abs, result.content);
-  return ok(`Edited ${display}: ${edits.length} replacement(s) applied${result.usedFuzzy ? " (fuzzy match used)" : ""}.`);
+  const text = `Edited ${display}: ${edits.length} replacement(s) applied${result.usedFuzzy ? " (fuzzy match used)" : ""}.`;
+  return structured(text, { result: text });
 }
 
 // ---------------------------------------------------------------------------
 // bash
 // ---------------------------------------------------------------------------
 export async function toolBash(ctx: ToolCtx, args: any): Promise<ToolResult> {
-  const { cfg, cwd } = ctx;
-  const bad = await workspaceProblem(ctx);
-  if (bad) return err(bad);
+  const { cfg } = ctx;
+  const target = targetFrom(args);
   const command = String(args?.command ?? "").trim();
+  const requestedCwd = cwdFrom(args);
   if (!command) return err("command must not be empty.");
 
   const requested = Number(args?.timeout);
@@ -421,13 +558,43 @@ export async function toolBash(ctx: ToolCtx, args: any): Promise<ToolResult> {
       : Math.min(cfg.limits.defaultBashTimeoutSeconds, cfg.limits.maxBashTimeoutSeconds);
 
   await ensureOutputDir();
-  const res = await runMerged("bash", ["-c", command], {
-    cwd,
-    timeoutMs: timeoutSeconds * 1000,
-    maxBytes: cfg.limits.maxBytes,
-  });
+  let res: RunResult;
 
-  if (res.spawnError) return err(`Failed to start bash: ${res.spawnError}`);
+  if (target) {
+    let lease: Awaited<ReturnType<typeof sshSessions.acquire>> | undefined;
+    try {
+      lease = await sshSessions.acquire(target, cfg.ssh);
+      const remoteCommand = lease.adapter.buildShellCommand(command, requestedCwd, timeoutSeconds);
+      const invocation = await lease.adapter.client.commandInvocation(remoteCommand);
+      // Prefer a remote timeout because only the remote host can reliably terminate its process tree.
+      // Hosts without a native remote timeout keep the old local-channel timeout behavior.
+      const remoteTimeout = lease.adapter.supportsRemoteTimeout;
+      res = await runMerged(invocation.executable, invocation.args, {
+        cwd: process.cwd(),
+        timeoutMs: (timeoutSeconds + (remoteTimeout ? 5 : 0)) * 1000,
+        maxBytes: cfg.limits.maxBytes,
+      });
+      // GNU timeout and the Windows wrapper use 124 specifically for an elapsed remote timeout.
+      if (remoteTimeout && !res.timedOut && res.code === 124) res.timedOut = true;
+    } catch (error) {
+      return remoteFailure(target, error);
+    } finally {
+      lease?.release();
+    }
+  } else {
+    const base = localCwd(ctx, args);
+    const bad = await workspaceProblem(ctx, base);
+    if (bad) return err(bad);
+    res = await runMerged("bash", ["-c", command], {
+      cwd: base,
+      timeoutMs: timeoutSeconds * 1000,
+      maxBytes: cfg.limits.maxBytes,
+    });
+  }
+
+  if (res.spawnError) {
+    return err(target ? `Failed to start SSH command for ${target}: ${res.spawnError}` : `Failed to start bash: ${res.spawnError}`);
+  }
 
   // Display content from the bounded tail buffer so it is the true last N lines.
   const tr = truncateTail(res.tail, { maxLines: cfg.limits.maxLines, maxBytes: cfg.limits.maxBytes });
@@ -436,8 +603,9 @@ export async function toolBash(ctx: ToolCtx, args: any): Promise<ToolResult> {
   // Determine truncation from the true totals, not from tr: res.tail is already bounded,
   // so checking truncation on that buffer again could incorrectly report it as complete.
   const truncated = res.totalBytes > cfg.limits.maxBytes || res.totalLines > cfg.limits.maxLines;
+  let fullLogPath = res.spillPath;
   if (truncated) {
-    let file = res.spillPath;
+    let file = fullLogPath;
     if (!file && res.fullText !== null) {
       // Byte size stayed below the memory threshold but line count exceeded the limit; save the complete output now.
       try {
@@ -445,6 +613,7 @@ export async function toolBash(ctx: ToolCtx, args: any): Promise<ToolResult> {
         await writeFile(p, res.fullText, { mode: 0o600 });
         await chmod(p, 0o600);
         file = p;
+        fullLogPath = p;
       } catch (e) {
         console.error("[code-mcp] failed to write full output log:", (e as Error).message);
       }
@@ -471,6 +640,6 @@ export async function toolBash(ctx: ToolCtx, args: any): Promise<ToolResult> {
   if (clamped) out += `\n[timeout clamped to the ${cfg.limits.maxBashTimeoutSeconds}s hard limit]`;
   if (!out.trim()) out = "(no output)";
 
-  return { content: [{ type: "text", text: out }], isError };
+  return structured(out, { output: out }, isError);
 }
 
