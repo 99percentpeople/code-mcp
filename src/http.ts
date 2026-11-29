@@ -86,7 +86,7 @@ async function authorize(request: Request, cfg: HttpConfig, keys: JWTVerifyGetKe
   try {
     const { payload } = await jwtVerify(token, keys, {
       issuer: cfg.issuer, audience: cfg.resource.href, typ: "at+jwt", algorithms: ["RS256"],
-      requiredClaims: ["sub", "client_id", "exp", "iat"], maxTokenAge: 15 * 60, clockTolerance: 5,
+      requiredClaims: ["sub", "client_id", "exp", "iat"], clockTolerance: 5,
     });
     if (payload.client_id !== cfg.clientId || typeof payload.sub !== "string" || !cfg.subjects.has(payload.sub)) return "forbidden";
     const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : [];
