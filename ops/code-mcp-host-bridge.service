@@ -1,0 +1,14 @@
+[Unit]
+Description=Private Unix socket for code-mcp host tools used by the authenticated Gemini gateway
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=CODE_MCP_HOST_BRIDGE_SOCKET=%h/.local/state/code-mcp/host-bridge/mcp.sock
+ExecStart=%h/.bun/bin/bun --no-env-file %h/code-mcp/src/host-bridge.ts
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

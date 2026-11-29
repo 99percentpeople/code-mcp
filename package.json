@@ -3,14 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Minimal stdio MCP server exposing pi-style coding tools and background jobs for remote ChatGPT connections.",
+  "description": "MCP coding tools and background jobs over stdio or an OAuth HTTPS bridge.",
   "scripts": {
     "start": "bun run src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun run tests/mcp-e2e-test.ts && bun run tests/lifecycle-test.ts && bun run tests/ssh-adapter-test.ts"
+    "test": "bun run tests/mcp-e2e-test.ts && bun run tests/lifecycle-test.ts && bun run tests/ssh-adapter-test.ts && bun test ./tests/http-test.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.2.18",
     "zod": "^4.6.5"
   },
   "devDependencies": {

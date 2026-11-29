@@ -1,0 +1,41 @@
+name: code-mcp-http
+services:
+  http:
+    build:
+      context: .
+      dockerfile: Dockerfile.http
+    env_file:
+      - ${MCP_HTTP_ENV_FILE:?Set MCP_HTTP_ENV_FILE to the private OAuth settings file}
+    environment:
+      MCP_BIND_HOST: 0.0.0.0
+      MCP_BIND_PORT: '8091'
+    ports:
+      - '127.0.0.1:8091:8091'
+    networks:
+      default:
+        gw_priority: 1
+      caddy:
+        aliases: [code-mcp-http]
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 64
+    mem_limit: 256m
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'bun', '-e', 'const r = await fetch("http://127.0.0.1:8091/healthz"); if (!r.ok) process.exit(1)']
+      interval: 30s
+      start_period: 8s
+      start_interval: 2s
+      timeout: 4s
+      retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: '5m'
+        max-file: '3'
+
+networks:
+  caddy:
+    external: true
+    name: caddy_default

@@ -1,0 +1,11 @@
+services:
+  http:
+    environment:
+      CODE_MCP_HOST_BRIDGE_SOCKET: /run/code-mcp-host/mcp.sock
+    volumes:
+      - type: bind
+        source: ${HOME}/.local/state/code-mcp/host-bridge
+        target: /run/code-mcp-host
+        read_only: true
+        bind:
+          create_host_path: false

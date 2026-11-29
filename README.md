@@ -1,16 +1,13 @@
 # code-mcp
 
-A small stdio MCP server that exposes local and SSH-targeted coding operations directly to a remote ChatGPT connection.
+An MCP server for local and SSH-targeted coding operations, usable over stdio or via a shared OAuth HTTPS endpoint.
 
 ```text
-ChatGPT -> Secure MCP Tunnel -> tunnel-client -> stdio -> code-mcp
-                                                   |
-                                                   +-> read / write / edit / bash / jobs
-                                                        |
-                                                        +-> optional SSH target
+ChatGPT / Gemini -> HTTPS + Auth0 -> private host bridge -> stdio code-mcp
+Local MCP clients --------------------------------------> stdio code-mcp
 ```
 
-There is no intermediate coding agent or second model. ChatGPT calls the MCP tools directly.
+The clients call the same tool implementation directly; there is no intermediate coding agent.
 
 > [!WARNING]
 > **code-mcp has no sandbox.** The tools can read, modify, and execute anything available to the local OS user that runs the server. Do not expose this server to untrusted clients.
@@ -37,7 +34,6 @@ There is no intermediate coding agent or second model. ChatGPT calls the MCP too
 - [Bun](https://bun.sh/)
 - Git, for the E2E test suite
 - System OpenSSH client (`ssh`) when using remote targets; normal `~/.ssh/config`, agent, keys, ProxyJump, and host-key settings are reused
-- Optional: OpenAI `tunnel-client` when connecting a local server through Secure MCP Tunnel
 
 ## Install
 
@@ -83,6 +79,35 @@ bun run start
 ```
 
 The server writes MCP protocol traffic to stdout and operational logs to stderr.
+
+## OAuth HTTPS entrypoint
+
+The same project provides an opt-in **OAuth-protected Streamable HTTP** entrypoint (`src/http.ts`) for ChatGPT and Gemini. The base Compose file serves only the bundled synthetic `status.txt` through the original `read` tool. Local `bun run start` still starts the stdio entrypoint.
+
+Set `MCP_HTTP_ENV_FILE` to a private environment file containing `MCP_RESOURCE_URL` (canonical public HTTPS `/mcp` URL), `MCP_ISSUER`, `MCP_JWKS_URI`, `MCP_CLIENT_ID`, `MCP_ALLOWED_SUBJECTS`, and `MCP_ALLOWED_ORIGINS` (include `https://gemini.google.com`). Do not store an OAuth client secret in this file. The configured Auth0 application must be pre-registered with Gemini's exact callback and an RS256 RFC 9068 access token for the resource with `mcp:read`.
+
+```sh
+bun test ./tests/http-test.ts
+MCP_HTTP_ENV_FILE="$HOME/.config/code-mcp/http.env" docker compose -f compose.http.yaml up -d --build --wait
+```
+
+The container uses the existing `caddy_default` network. Proxy only `/mcp` and the two `/.well-known/oauth-protected-resource` paths to `code-mcp-http:8091`; the published host port binds only to `127.0.0.1`. In ChatGPT, use **Server URL + OAuth** for a custom MCP connection; in Gemini Web, use **Connected Apps → Custom apps**. Both can use the same Auth0 client if it lists each connection's exact callback URI.
+
+### Explicit host-tool mode
+
+> [!WARNING]
+> The optional host mode is **not a sandbox**. The one allowlisted OAuth user can execute commands and access files and SSH capabilities available to the local service account. Do not use it with shared, third-party or untrusted identities. Keep the OAuth challenge and exact token checks enabled.
+
+On the Raspberry Pi, install `ops/code-mcp-host-bridge.service` as a user service and start it. It launches a **separate instance** of the original stdio server with the same user's permissions, then listens on a mode-0600 Unix socket inside a mode-0700 directory. The Compose overlay mounts only that directory, read-only. The gateway verifies each token before proxying any MCP request and does not forward authorization or cookies. HTTP clients use the same host-bridge process and job list; separate local stdio instances do not share those jobs.
+
+```sh
+install -Dm644 ops/code-mcp-host-bridge.service "$HOME/.config/systemd/user/code-mcp-host-bridge.service"
+systemctl --user daemon-reload
+systemctl --user enable --now code-mcp-host-bridge.service
+MCP_HTTP_ENV_FILE="$HOME/.config/code-mcp/http.env" docker compose -f compose.http.yaml -f compose.host-bridge.yaml up -d --build --wait
+```
+
+In Auth0, add the `mcp:host` permission to the existing MCP API and grant it only to the dedicated Gemini app's User-Delegated access (and to the approved user if API RBAC is enabled). Reconnect OAuth in Gemini and refresh its tool discovery. A token with only the old `mcp:read` scope still sees the read-only test fixture and cannot call the host process. To revoke host access, stop `code-mcp-host-bridge.service` (host-scope tool requests fail closed); redeploy without `-f compose.host-bridge.yaml` to return to the test file.
 
 ## Tool surface
 
@@ -181,7 +206,7 @@ Job state is kept in the current `code-mcp` process. Restarting the process term
 
 The server checks the config file's mtime and size on every tool call.
 
-If the file changes, the server reloads it without restarting the tunnel or MCP process. If the new JSON is invalid, the last valid configuration stays active.
+If the file changes, the server reloads it without restarting the MCP process. If the new JSON is invalid, the last valid configuration stays active.
 
 To force a reload even when mtime and size are unchanged:
 
@@ -310,25 +335,6 @@ That means:
 Run this server only under an account whose permissions match the trust level you want the MCP client to have.
 
 For stronger isolation, use an OS/container boundary or add explicit path and command restrictions before exposing the server.
-
-## OpenAI Secure MCP Tunnel
-
-ChatGPT cannot directly connect to a local stdio MCP process. For a local or private server, OpenAI Secure MCP Tunnel can provide the remote connection without exposing a public inbound endpoint.
-
-A minimal stdio tunnel invocation looks like this:
-
-```bash
-tunnel-client run \
-  --control-plane.tunnel-id "tunnel_xxxxxxxx" \
-  --control-plane.api-key "file:$HOME/.config/tunnel-client/control-plane-api-key" \
-  --mcp.command "bun run /absolute/path/to/code-mcp/src/index.ts"
-```
-
-Optional health endpoints can be added with your `tunnel-client` version's health flags.
-
-Then configure the corresponding custom MCP app/connection in ChatGPT to use the same Secure MCP Tunnel ID.
-
-Tunnel availability and custom MCP permissions depend on your ChatGPT plan and workspace configuration. See [OpenAI's current MCP documentation](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt) before deployment.
 
 ## Tests
 

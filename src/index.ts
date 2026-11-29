@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
 /**
- * code-mcp exposes local coding operations directly as MCP tools for remote ChatGPT use.
- * ---------------------------------------------------------------------------
- *   ChatGPT ──OpenAI tunnel──> tunnel-client ──stdio──> this process
+ * code-mcp exposes local and SSH-backed coding operations over stdio.
+ * Local clients and the authenticated HTTPS host bridge launch this process.
  *
  * The core tool surface follows pi agent (read / write / edit / bash), with
  * bash background mode plus job_status / job_send for tasks that exceed a single MCP response window.
@@ -27,6 +26,7 @@ import * as T from "./tools.ts";
 import * as J from "./jobs.ts";
 import { sshSessions } from "./ssh/session-manager.ts";
 import { formatSize } from "./truncate.ts";
+import { readDescription, readInputSchema, readOutputSchema } from "./read-tool.ts";
 
 const VERSION = "0.1.0";
 const startedAt = Date.now();
@@ -122,7 +122,7 @@ function buildDescriptions(cfg: Config) {
   const kb = cfg.limits.maxBytes / 1024;
   const max = cfg.limits.maxLines;
   return {
-    read: `Read the contents of a local file or a file on an SSH target. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${max} lines or ${kb}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+    read: readDescription(cfg),
     write:
       "Write content to a local file or a file on an SSH target. Creates the file if it doesn't exist, overwrites if it does, and automatically creates parent directories.",
     edit: "Edit a local file or a file on an SSH target using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits.",
@@ -274,17 +274,9 @@ const desc0 = buildDescriptions(cfg0);
 register(
   "read",
   desc0.read,
-  {
-    target: z.string().optional().describe("Optional SSH target or Host alias from OpenSSH config"),
-    path: z.string().describe("Path to the file to read (local or native remote path)"),
-    offset: z.coerce.number().optional().describe("Line number to start reading from (1-indexed)"),
-    limit: z.coerce.number().optional().describe("Maximum number of lines to read"),
-  },
-  (ctx, a) => T.toolRead(ctx, a),
-  {
-    text: z.string().optional(),
-    mimeType: z.string().optional(),
-  },
+  readInputSchema,
+  T.toolRead,
+  readOutputSchema,
 );
 
 register(
