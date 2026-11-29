@@ -3,6 +3,3 @@
 !bun.lock
 !src/
 !src/**
-!fixtures/
-!fixtures/http/
-!fixtures/http/status.txt

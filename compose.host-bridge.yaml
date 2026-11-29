@@ -1,5 +1,6 @@
 services:
   http:
+    user: "${CODE_MCP_UID:-1000}:${CODE_MCP_GID:-1000}"
     environment:
       CODE_MCP_HOST_BRIDGE_SOCKET: /run/code-mcp-host/mcp.sock
     volumes:

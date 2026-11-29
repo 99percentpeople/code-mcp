@@ -82,32 +82,24 @@ The server writes MCP protocol traffic to stdout and operational logs to stderr.
 
 ## OAuth HTTPS entrypoint
 
-The same project provides an opt-in **OAuth-protected Streamable HTTP** entrypoint (`src/http.ts`) for ChatGPT and Gemini. The base Compose file serves only the bundled synthetic `status.txt` through the original `read` tool. Local `bun run start` still starts the stdio entrypoint.
+> [!WARNING]
+> The HTTPS host bridge is **not a sandbox**. The one allowlisted OAuth user can execute commands and access files and SSH capabilities available to the local service account. Do not use it with shared, third-party or untrusted identities. Keep the OAuth challenge and exact token checks enabled.
 
-Set `MCP_HTTP_ENV_FILE` to a private environment file containing `MCP_RESOURCE_URL` (canonical public HTTPS `/mcp` URL), `MCP_ISSUER`, `MCP_JWKS_URI`, `MCP_CLIENT_ID`, `MCP_ALLOWED_SUBJECTS`, and `MCP_ALLOWED_ORIGINS` (include `https://gemini.google.com`). Do not store an OAuth client secret in this file. The configured Auth0 application must be pre-registered with Gemini's exact callback and an RS256 RFC 9068 access token for the resource with `mcp:read`.
+The same project provides an opt-in **OAuth-protected Streamable HTTP** entrypoint (`src/http.ts`) for ChatGPT and Gemini, backed by a private Unix socket bridge (`src/host-bridge.ts`). Local `bun run start` still starts the stdio entrypoint.
+
+Set `MCP_HTTP_ENV_FILE` to a private environment file containing `MCP_RESOURCE_URL` (canonical public HTTPS `/mcp` URL), `MCP_ISSUER`, `MCP_JWKS_URI`, `MCP_CLIENT_ID`, `MCP_ALLOWED_SUBJECTS` (exactly one subject), and `MCP_ALLOWED_ORIGINS` (include `https://gemini.google.com`). Do not store an OAuth client secret in this file. In Auth0, pre-register the client callback URI, add the `mcp:host` permission to the MCP API, and grant it only to the approved user/application with RS256 RFC 9068 access tokens.
+
+On the host, install `ops/code-mcp-host-bridge.service` as a user service and start it. It launches a **separate instance** of the original stdio server with the same user's permissions, then listens on a mode-0600 Unix socket inside a mode-0700 directory. The Compose overlay mounts only that directory, read-only. The gateway verifies each token before proxying any MCP request and does not forward authorization or cookies. HTTP clients use the same host-bridge process and job list; separate local stdio instances do not share those jobs.
 
 ```sh
 bun test ./tests/http-test.ts
-MCP_HTTP_ENV_FILE="$HOME/.config/code-mcp/http.env" docker compose -f compose.http.yaml up -d --build --wait
-```
-
-The container uses the existing `caddy_default` network. Proxy only `/mcp` and the two `/.well-known/oauth-protected-resource` paths to `code-mcp-http:8091`; the published host port binds only to `127.0.0.1`. In ChatGPT, use **Server URL + OAuth** for a custom MCP connection; in Gemini Web, use **Connected Apps → Custom apps**. Both can use the same Auth0 client if it lists each connection's exact callback URI.
-
-### Explicit host-tool mode
-
-> [!WARNING]
-> The optional host mode is **not a sandbox**. The one allowlisted OAuth user can execute commands and access files and SSH capabilities available to the local service account. Do not use it with shared, third-party or untrusted identities. Keep the OAuth challenge and exact token checks enabled.
-
-On the Raspberry Pi, install `ops/code-mcp-host-bridge.service` as a user service and start it. It launches a **separate instance** of the original stdio server with the same user's permissions, then listens on a mode-0600 Unix socket inside a mode-0700 directory. The Compose overlay mounts only that directory, read-only. The gateway verifies each token before proxying any MCP request and does not forward authorization or cookies. HTTP clients use the same host-bridge process and job list; separate local stdio instances do not share those jobs.
-
-```sh
 install -Dm644 ops/code-mcp-host-bridge.service "$HOME/.config/systemd/user/code-mcp-host-bridge.service"
 systemctl --user daemon-reload
 systemctl --user enable --now code-mcp-host-bridge.service
 MCP_HTTP_ENV_FILE="$HOME/.config/code-mcp/http.env" docker compose -f compose.http.yaml -f compose.host-bridge.yaml up -d --build --wait
 ```
 
-In Auth0, add the `mcp:host` permission to the existing MCP API and grant it only to the dedicated Gemini app's User-Delegated access (and to the approved user if API RBAC is enabled). Reconnect OAuth in Gemini and refresh its tool discovery. A token with only the old `mcp:read` scope still sees the read-only test fixture and cannot call the host process. To revoke host access, stop `code-mcp-host-bridge.service` (host-scope tool requests fail closed); redeploy without `-f compose.host-bridge.yaml` to return to the test file.
+The container uses the existing `caddy_default` network. Proxy only `/mcp` and the two `/.well-known/oauth-protected-resource` paths to `code-mcp-http:8091`; the published host port binds only to `127.0.0.1`. In ChatGPT, use **Server URL + OAuth** for a custom MCP connection; in Gemini Web, use **Connected Apps → Custom apps**. Both can use the same Auth0 client if it lists each connection's exact callback URI. To revoke host access immediately, stop `code-mcp-host-bridge.service` (all tool requests fail closed with `503`).
 
 ## Tool surface
 

@@ -1,2 +1,0 @@
-code-mcp HTTPS connection test OK.
-This fixture is served by the original code-mcp read tool.

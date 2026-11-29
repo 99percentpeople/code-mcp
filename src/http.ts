@@ -1,18 +1,9 @@
-import { lstat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { isAbsolute, resolve } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
-import type { Config } from "./config.ts";
-import { readInputSchema, readOutputSchema } from "./read-tool.ts";
-import { toolRead } from "./tools.ts";
 
 const PATH = "/mcp";
 const METADATA_PATH = "/.well-known/oauth-protected-resource";
-const READ_SCOPE = "mcp:read";
 const HOST_SCOPE = "mcp:host";
-const FIXTURE = "status.txt";
-const FIXTURE_MAX_BODY_BYTES = 64 * 1024;
 const HOST_BRIDGE_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const loopbackHost = /^(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?$/;
 const invalidTokenCodes = new Set([
@@ -30,7 +21,7 @@ interface HttpConfig {
   origins: ReadonlySet<string>;
   listen: "127.0.0.1" | "0.0.0.0";
   port: number;
-  bridgeSocket?: string;
+  bridgeSocket: string;
 }
 
 function required(env: Env, key: string): string {
@@ -69,14 +60,14 @@ export function loadHttpConfig(env: Env = process.env): HttpConfig {
   const port = Number(env.MCP_BIND_PORT ?? 8091);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid MCP_BIND_PORT");
   if (env.MCP_JWT_ALG && env.MCP_JWT_ALG !== "RS256") throw new Error("This HTTP entrypoint requires RS256 access tokens");
-  const bridgeSocket = env.CODE_MCP_HOST_BRIDGE_SOCKET;
-  if (bridgeSocket !== undefined && (!isAbsolute(bridgeSocket) || resolve(bridgeSocket) !== bridgeSocket || subjects.size !== 1)) {
+  const bridgeSocket = required(env, "CODE_MCP_HOST_BRIDGE_SOCKET");
+  if (!isAbsolute(bridgeSocket) || resolve(bridgeSocket) !== bridgeSocket || subjects.size !== 1) {
     throw new Error("Host-tool mode requires an absolute Unix socket path and exactly one approved subject");
   }
   return { resource, issuer, jwks, clientId, subjects, origins, listen, port, bridgeSocket };
 }
 
-type Auth = "read" | "host" | "absent" | "invalid" | "forbidden" | "scope" | "unavailable";
+type Auth = "host" | "absent" | "invalid" | "forbidden" | "scope" | "unavailable";
 
 async function authorize(request: Request, cfg: HttpConfig, keys: JWTVerifyGetKey): Promise<Auth> {
   const header = request.headers.get("Authorization");
@@ -90,63 +81,19 @@ async function authorize(request: Request, cfg: HttpConfig, keys: JWTVerifyGetKe
     });
     if (payload.client_id !== cfg.clientId || typeof payload.sub !== "string" || !cfg.subjects.has(payload.sub)) return "forbidden";
     const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/) : [];
-    if (cfg.bridgeSocket && scopes.includes(HOST_SCOPE)) return "host";
-    return scopes.includes(READ_SCOPE) ? "read" : "scope";
+    return scopes.includes(HOST_SCOPE) ? "host" : "scope";
   } catch (error) {
     const code = (error as { code?: string } | null)?.code;
     return code && invalidTokenCodes.has(code) ? "invalid" : "unavailable";
   }
 }
 
-export function createFixtureConfig(fixtureDir: string): Config {
-  return {
-    defaultCwd: fixtureDir,
-    limits: {
-      maxLines: 2000,
-      maxBytes: 50 * 1024,
-      maxWriteBytes: 1024 * 1024,
-      maxImageBytes: 5 * 1024 * 1024,
-      defaultBashTimeoutSeconds: 100,
-      maxBashTimeoutSeconds: 110,
-    },
-    ssh: { idleTimeoutSeconds: 600, connectTimeoutSeconds: 10, maxSessions: 8 },
-    auditFile: "",
-  };
-}
-
-function publicServer(fixtureConfig: Config): McpServer {
-  const server = new McpServer({ name: "code-mcp", version: "0.1.0" }, {
-    instructions: `This is a connection test. The original read tool can only read ${FIXTURE}; no other tools or targets are available here.`,
-  });
-  server.registerTool("read", {
-    description: `Read the approved connection-test file ${FIXTURE}. Do not pass target.`,
-    inputSchema: readInputSchema, outputSchema: readOutputSchema,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async (args) => {
-    if (args.path !== FIXTURE || args.target !== undefined) {
-      return { content: [{ type: "text", text: `Only ${FIXTURE} without an SSH target is allowed.` }], isError: true };
-    }
-    try {
-      // Never pass caller-controlled path or target into the original implementation.
-      const file = await lstat(join(fixtureConfig.defaultCwd, FIXTURE));
-      if (!file.isFile() || file.size > 4096) throw new Error("Invalid fixture");
-      const result = await toolRead({ cfg: fixtureConfig, cwd: fixtureConfig.defaultCwd }, {
-        path: FIXTURE, offset: args.offset, limit: args.limit,
-      });
-      return { ...result };
-    } catch {
-      return { content: [{ type: "text", text: "Test file unavailable." }], isError: true };
-    }
-  });
-  return server;
-}
-
-export function createHttpGateway(cfg: HttpConfig, fixtureConfig: Config, keys: JWTVerifyGetKey = createRemoteJWKSet(cfg.jwks, {
+export function createHttpGateway(cfg: HttpConfig, keys: JWTVerifyGetKey = createRemoteJWKSet(cfg.jwks, {
   timeoutDuration: 3000, cooldownDuration: 30_000, cacheMaxAge: 300_000,
 })): (request: Request) => Promise<Response> {
   const resourceMetadata = `${METADATA_PATH}${PATH}`;
   const metadataUrl = new URL(resourceMetadata, cfg.resource.origin).href;
-  const challenge = `Bearer resource_metadata="${metadataUrl}", scope="${cfg.bridgeSocket ? HOST_SCOPE : READ_SCOPE}"`;
+  const challenge = `Bearer resource_metadata="${metadataUrl}", scope="${HOST_SCOPE}"`;
   let requests = 0;
   return async (request) => {
     const url = new URL(request.url);
@@ -170,11 +117,9 @@ export function createHttpGateway(cfg: HttpConfig, fixtureConfig: Config, keys: 
     };
     const json = (status: number, body: object, headers?: Record<string, string>) => finish(Response.json(body, { status, headers }));
     if (url.pathname === "/healthz" && localHost && request.method === "GET") {
-      if (cfg.bridgeSocket) {
-        const ready = await fetch("http://localhost/healthz", { unix: cfg.bridgeSocket, redirect: "error", signal: AbortSignal.timeout(2000) })
-          .then((r) => r.status === 204, () => false);
-        if (!ready) return json(503, { error: "host_bridge_unavailable" });
-      }
+      const ready = await fetch("http://localhost/healthz", { unix: cfg.bridgeSocket, redirect: "error", signal: AbortSignal.timeout(2000) })
+        .then((r) => r.status === 204, () => false);
+      if (!ready) return json(503, { error: "host_bridge_unavailable" });
       return json(200, { status: "ok" });
     }
     const metadata = url.pathname === METADATA_PATH || url.pathname === resourceMetadata;
@@ -183,8 +128,7 @@ export function createHttpGateway(cfg: HttpConfig, fixtureConfig: Config, keys: 
     if (metadata) {
       if (request.method !== "GET" && request.method !== "HEAD") return json(405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
       return json(200, { resource: cfg.resource.href, authorization_servers: [cfg.issuer],
-        scopes_supported: cfg.bridgeSocket ? [HOST_SCOPE, READ_SCOPE] : [READ_SCOPE],
-        bearer_methods_supported: ["header"], resource_name: "code-mcp" });
+        scopes_supported: [HOST_SCOPE], bearer_methods_supported: ["header"], resource_name: "code-mcp" });
     }
     if (requests >= 16) return json(503, { error: "busy" }, { "Retry-After": "2" });
     requests++;
@@ -196,32 +140,24 @@ export function createHttpGateway(cfg: HttpConfig, fixtureConfig: Config, keys: 
         case "forbidden": return json(403, { error: "forbidden" });
         case "scope": return json(403, { error: "insufficient_scope" }, { "WWW-Authenticate": `${challenge}, error="insufficient_scope"` });
         case "unavailable": return json(503, { error: "authorization_unavailable" }, { "Retry-After": "5" });
-        case "read": case "host": break;
+        case "host": break;
       }
       if (request.method !== "POST") return json(405, { error: "method_not_allowed" }, { Allow: "POST" });
-      if (auth === "host" && cfg.bridgeSocket) {
-        // Forward only MCP framing, never Authorization, cookies, Origin or forwarded identity headers.
-        const headers = new Headers();
-        for (const name of ["Accept", "Content-Type", "MCP-Protocol-Version"]) {
-          const value = request.headers.get(name);
-          if (value !== null) headers.set(name, value);
-        }
-        try {
-          return finish(await fetch("http://localhost/mcp", {
-            unix: cfg.bridgeSocket, method: "POST", headers, body: await request.arrayBuffer(),
-            redirect: "error", signal: AbortSignal.timeout(120_000),
-          }));
-        } catch (error) {
-          console.error("[code-mcp-http] host bridge request failed:", error instanceof Error ? error.message : String(error));
-          return json(503, { error: "host_bridge_unavailable" });
-        }
+      // Forward only MCP framing, never Authorization, cookies, Origin or forwarded identity headers.
+      const headers = new Headers();
+      for (const name of ["Accept", "Content-Type", "MCP-Protocol-Version"]) {
+        const value = request.headers.get(name);
+        if (value !== null) headers.set(name, value);
       }
-      const server = publicServer(fixtureConfig);
       try {
-        const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
-        await server.connect(transport);
-        return finish(await transport.handleRequest(request));
-      } finally { await server.close(); }
+        return finish(await fetch("http://localhost/mcp", {
+          unix: cfg.bridgeSocket, method: "POST", headers, body: await request.arrayBuffer(),
+          redirect: "error", signal: AbortSignal.timeout(120_000),
+        }));
+      } catch (error) {
+        console.error("[code-mcp-http] host bridge request failed:", error instanceof Error ? error.message : String(error));
+        return json(503, { error: "host_bridge_unavailable" });
+      }
     } catch (error) {
       console.error("[code-mcp-http] internal error:", error instanceof Error ? error.message : String(error));
       return json(500, { error: "internal_error" });
@@ -231,12 +167,8 @@ export function createHttpGateway(cfg: HttpConfig, fixtureConfig: Config, keys: 
 
 if (import.meta.main) {
   const cfg = loadHttpConfig();
-  const fixtureDir = resolve(import.meta.dir, "../fixtures/http");
-  const fixture = await lstat(join(fixtureDir, FIXTURE));
-  if (!fixture.isFile() || fixture.size > 4096) throw new Error("Expected a small regular test fixture");
-  const fixtureConfig = createFixtureConfig(fixtureDir);
-  const server = Bun.serve({ hostname: cfg.listen, port: cfg.port, idleTimeout: cfg.bridgeSocket ? 125 : 10,
-    maxRequestBodySize: cfg.bridgeSocket ? HOST_BRIDGE_MAX_BODY_BYTES : FIXTURE_MAX_BODY_BYTES, fetch: createHttpGateway(cfg, fixtureConfig) });
+  const server = Bun.serve({ hostname: cfg.listen, port: cfg.port, idleTimeout: 125,
+    maxRequestBodySize: HOST_BRIDGE_MAX_BODY_BYTES, fetch: createHttpGateway(cfg) });
   console.info(`[code-mcp-http] ready on ${server.hostname}:${server.port}`);
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => void server.stop());
 }
